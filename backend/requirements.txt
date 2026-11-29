@@ -1,0 +1,21 @@
+# Backend dependencies
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+pydantic-settings==2.7.1
+supabase==2.11.0
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+celery[redis]==5.4.0
+redis==5.2.1
+faster-whisper==1.1.0
+scenedetect[opencv]==0.6.5
+opencv-python-headless==4.10.0.84
+numpy==2.2.1
+httpx==0.28.1
+yt-dlp==2024.12.23
+Pillow==11.1.0
+pysrt==1.1.2
+python-dotenv==1.0.1
+aiofiles==24.1.0

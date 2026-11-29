@@ -1,0 +1,10 @@
+node_modules/
+.next/
+__pycache__/
+*.pyc
+.env
+backend/uploads/
+backend/outputs/
+backend/*.db
+backend/*.sqlite*
+.DS_Store

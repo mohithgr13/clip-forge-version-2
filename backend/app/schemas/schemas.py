@@ -1,0 +1,220 @@
+"""ClipForge AI - Pydantic Schemas"""
+from pydantic import BaseModel, Field
+from typing import Optional, List
+from datetime import datetime
+from enum import Enum
+
+
+# === Enums ===
+class ProcessingStatus(str, Enum):
+    PENDING = "pending"
+    UPLOADING = "uploading"
+    DOWNLOADING = "downloading"
+    EXTRACTING_AUDIO = "extracting_audio"
+    TRANSCRIBING = "transcribing"
+    ANALYZING = "analyzing"
+    GENERATING_CLIPS = "generating_clips"
+    RENDERING = "rendering"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ClipCategory(str, Enum):
+    THRILLING = "thrilling"
+    FUNNY = "funny"
+    EMOTIONAL = "emotional"
+    SURPRISING = "surprising"
+    INFORMATIVE = "informative"
+    POWERFUL = "powerful"
+    HOOK = "hook"
+
+
+class EditingPreset(str, Enum):
+    PODCAST = "podcast"
+    GAMING = "gaming"
+    MOTIVATIONAL = "motivational"
+    CINEMATIC = "cinematic"
+    FUNNY = "funny"
+    EDUCATIONAL = "educational"
+
+
+class AspectRatio(str, Enum):
+    VERTICAL = "9:16"
+    SQUARE = "1:1"
+    HORIZONTAL = "16:9"
+
+
+# === Auth ===
+class UserAuth(BaseModel):
+    email: str
+    password: str
+    full_name: Optional[str] = None
+
+
+class UserProfile(BaseModel):
+    id: str
+    email: str
+    full_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    plan: str = "free"
+    credits: int = 10
+    videos_processed: int = 0
+    clips_generated: int = 0
+    created_at: Optional[datetime] = None
+
+
+class UserProfileUpdate(BaseModel):
+    full_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+
+
+# === Video / Project ===
+class VideoUploadResponse(BaseModel):
+    id: Optional[str] = None
+    project_id: str
+    filename: str
+    file_size: int
+    duration: Optional[float] = None
+    resolution: Optional[str] = None
+    status: ProcessingStatus = ProcessingStatus.PENDING
+
+
+class YouTubeURLRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+    max_duration_minutes: int = 60
+
+
+class ProjectCreate(BaseModel):
+    title: str
+    source_type: str = "upload"  # "upload" or "youtube"
+    youtube_url: Optional[str] = None
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    user_id: str
+    title: str
+    source_type: str
+    source_url: Optional[str] = None
+    video_path: Optional[str] = None
+    duration: Optional[float] = None
+    resolution: Optional[str] = None
+    status: ProcessingStatus
+    progress: float = 0.0
+    current_step: str = ""
+    message: str = ""
+    clips_count: int = 0
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+
+class ProjectListResponse(BaseModel):
+    projects: List[ProjectResponse]
+    total: int
+
+
+# === Transcription ===
+class TranscriptSegment(BaseModel):
+    start: float
+    end: float
+    text: str
+    confidence: float = 0.0
+    words: Optional[List[dict]] = None
+
+
+class TranscriptResponse(BaseModel):
+    project_id: str
+    language: str
+    segments: List[TranscriptSegment]
+    full_text: str
+
+
+# === Clip ===
+class ClipCandidate(BaseModel):
+    start_time: float
+    end_time: float
+    duration: float
+    title: str
+    description: str
+    category: ClipCategory
+    engagement_score: float = Field(ge=0, le=100)
+    hook_strength: float = Field(ge=0, le=10)
+    emotional_intensity: float = Field(ge=0, le=10)
+    surprise_factor: float = Field(ge=0, le=10)
+    information_value: float = Field(ge=0, le=10)
+    transcript_excerpt: str
+    reasoning: str
+
+
+class ClipGenerateRequest(BaseModel):
+    project_id: str
+    max_clips: int = 5
+    min_duration: int = 15
+    max_duration: int = 60
+    categories: Optional[List[ClipCategory]] = None
+    preset: EditingPreset = EditingPreset.PODCAST
+    aspect_ratio: AspectRatio = AspectRatio.VERTICAL
+    add_captions: bool = True
+    add_zoom: bool = True
+
+
+class ClipResponse(BaseModel):
+    id: str
+    project_id: str
+    title: str
+    description: str
+    category: ClipCategory
+    start_time: float
+    end_time: float
+    duration: float
+    engagement_score: float
+    preset: EditingPreset
+    aspect_ratio: AspectRatio
+    has_captions: bool = False
+    video_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    status: ProcessingStatus
+    created_at: datetime
+
+
+class ClipUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    preset: Optional[EditingPreset] = None
+    aspect_ratio: Optional[AspectRatio] = None
+    add_captions: Optional[bool] = None
+    add_zoom: Optional[bool] = None
+
+
+class ClipListResponse(BaseModel):
+    clips: List[ClipResponse]
+    total: int
+
+
+# === Processing ===
+class ProcessingStatusResponse(BaseModel):
+    project_id: str
+    status: ProcessingStatus
+    progress: float = 0.0
+    current_step: str = ""
+    message: str = ""
+    error: Optional[str] = None
+
+
+# === Dashboard ===
+class DashboardStats(BaseModel):
+    total_videos: int = 0
+    total_clips: int = 0
+    credits_remaining: int = 10
+    plan: str = "free"
+    recent_projects: List[ProjectResponse] = []
+
+
+# === Pricing ===
+class PlanInfo(BaseModel):
+    name: str
+    price: float
+    features: List[str]
+    limits: dict
