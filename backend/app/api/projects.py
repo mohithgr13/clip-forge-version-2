@@ -1,18 +1,20 @@
 """ClipForge AI - Projects API Routes"""
-import uuid
+import shutil
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, BackgroundTasks
 from typing import Optional, List
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, BackgroundTasks
 from app.schemas.schemas import (
     ProjectResponse, ProjectListResponse, DashboardStats, ProcessingStatus,
-    ClipResponse, ClipListResponse, ClipGenerateRequest, ClipUpdateRequest,
-    YouTubeURLRequest, VideoUploadResponse
+    ClipResponse, ClipGenerateRequest, ClipUpdateRequest,
+    YouTubeURLRequest
 )
+from app.core.config import settings
+from app.core.database import delete_video_record
 from app.api.auth import get_current_user
-from app.api.videos import get_videos_db, upload_video, ingest_youtube
+from app.api.videos import get_videos_db, upload_video, ingest_youtube, stop_live_capture
 from app.api.clips import (
-    get_clips_db, process_video_pipeline,
-    list_clips as api_list_clips,
+    get_clips_db, queue_clip_generation,
+    serialize_clip_response,
     get_clip as api_get_clip,
     update_clip as api_update_clip,
     delete_clip as api_delete_clip
@@ -36,6 +38,10 @@ def _to_project_response(v: dict) -> ProjectResponse:
         current_step=v.get("current_step", ""),
         message=v.get("message", ""),
         clips_count=v.get("clips_count", 0),
+        clips_ready=int(v.get("clips_ready") or v.get("clips_count") or 0),
+        is_live=bool(v.get("is_live", False)),
+        first_clip_ready_ms=v.get("first_clip_ready_ms"),
+        perf_summary=v.get("perf_summary"),
         created_at=v.get("created_at", datetime.now()),
         updated_at=v.get("updated_at"),
     )
@@ -53,9 +59,7 @@ async def list_projects(
         v for v in videos.values() if v.get("user_id") == user["id"]
     ]
     user_projects.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
-    
     projects = [_to_project_response(v) for v in user_projects[skip:skip + limit]]
-    
     return ProjectListResponse(projects=projects, total=len(user_projects))
 
 
@@ -66,25 +70,21 @@ async def get_dashboard(user: dict = Depends(get_current_user)):
     user_projects = [
         v for v in videos.values() if v.get("user_id") == user["id"]
     ]
-    
     total_clips = sum(v.get("clips_count", 0) for v in user_projects)
-    
     recent = sorted(
         user_projects, key=lambda x: str(x.get("created_at", "")), reverse=True
     )[:5]
-    
     recent_projects = [_to_project_response(v) for v in recent]
-    
+
     return DashboardStats(
         total_videos=len(user_projects),
         total_clips=total_clips,
-        credits_remaining=user.get("credits", 10),
+        credits_remaining=int(user.get("credits", 0)),
         plan=user.get("plan", "free"),
         recent_projects=recent_projects,
     )
 
 
-# Alias upload & youtube under /projects
 @router.post("/upload")
 async def projects_upload_alias(
     file: UploadFile = File(...),
@@ -103,6 +103,24 @@ async def projects_youtube_alias(
     return await ingest_youtube(data=data, background_tasks=background_tasks, user=user)
 
 
+@router.post("/live")
+async def projects_live_alias(
+    data: YouTubeURLRequest,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
+    data.is_live = True
+    return await ingest_youtube(data=data, background_tasks=background_tasks, user=user)
+
+
+@router.post("/{project_id}/stop-live")
+async def projects_stop_live_alias(
+    project_id: str,
+    user: dict = Depends(get_current_user),
+):
+    return await stop_live_capture(video_id=project_id, user=user)
+
+
 @router.get("/{project_id}", response_model=ProjectResponse)
 async def get_project(project_id: str, user: dict = Depends(get_current_user)):
     """Get a specific project."""
@@ -112,11 +130,9 @@ async def get_project(project_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Project not found")
     if video["user_id"] != user["id"]:
         raise HTTPException(status_code=403, detail="Access denied")
-    
     return _to_project_response(video)
 
 
-# Clips sub-routes under /projects/{project_id}/...
 @router.post("/{project_id}/generate")
 async def project_generate_clips(
     project_id: str,
@@ -125,40 +141,16 @@ async def project_generate_clips(
     force: bool = False,
     user: dict = Depends(get_current_user),
 ):
+    """Queue AI clip generation for a project with credit & plan validation."""
     if req is None:
         req = ClipGenerateRequest(project_id=project_id)
-    videos = get_videos_db()
-    video = videos.get(project_id)
-    if not video:
-        raise HTTPException(status_code=404, detail="Project not found")
-    if video["user_id"] != user["id"]:
-        raise HTTPException(status_code=403, detail="Access denied")
-
-    active_statuses = {
-        ProcessingStatus.DOWNLOADING,
-        ProcessingStatus.EXTRACTING_AUDIO,
-        ProcessingStatus.TRANSCRIBING,
-        ProcessingStatus.ANALYZING,
-        ProcessingStatus.GENERATING_CLIPS,
-        ProcessingStatus.RENDERING,
-    }
-    if video.get("status") in active_statuses:
-        return {"message": "Processing is already in progress.", "status": video["status"]}
-    if video.get("status") == ProcessingStatus.COMPLETED and not force:
-        return {"message": "Clips already generated.", "status": video["status"]}
-
-    video["status"] = ProcessingStatus.EXTRACTING_AUDIO
-    video["progress"] = 10
-    video["current_step"] = "Starting AI analysis..."
-    video["message"] = ""
-
-    background_tasks.add_task(
-        process_video_pipeline,
+    return await queue_clip_generation(
         project_id=project_id,
-        config=req.model_dump(),
+        req=req,
+        background_tasks=background_tasks,
+        force=force,
         user=user,
     )
-    return {"message": "AI clip generation queued successfully"}
 
 
 @router.get("/{project_id}/clips", response_model=List[ClipResponse])
@@ -166,9 +158,16 @@ async def project_list_clips(
     project_id: str,
     user: dict = Depends(get_current_user),
 ):
+    videos = get_videos_db()
+    video = videos.get(project_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if video["user_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied")
+
     clips_db = get_clips_db()
     clips = [
-        ClipResponse(**c) for c in clips_db.values()
+        serialize_clip_response(c, video) for c in clips_db.values()
         if c["project_id"] == project_id
     ]
     clips.sort(key=lambda c: c.engagement_score, reverse=True)
@@ -205,24 +204,21 @@ async def project_delete_clip(
 
 @router.delete("/{project_id}")
 async def delete_project(project_id: str, user: dict = Depends(get_current_user)):
-    """Delete a project."""
+    """Delete a project, its clips, and media files on disk."""
     videos = get_videos_db()
     video = videos.get(project_id)
     if not video:
         raise HTTPException(status_code=404, detail="Project not found")
     if video["user_id"] != user["id"]:
         raise HTTPException(status_code=403, detail="Access denied")
-    
-    # Clean up files
-    import shutil
-    from pathlib import Path
-    from app.core.config import settings
-    project_dir = Path(settings.UPLOAD_DIR) / project_id
-    if project_dir.exists():
-        shutil.rmtree(project_dir, ignore_errors=True)
-    output_dir = Path(settings.OUTPUT_DIR) / project_id
-    if output_dir.exists():
-        shutil.rmtree(output_dir, ignore_errors=True)
-    
+
+    shutil.rmtree(settings.upload_path / project_id, ignore_errors=True)
+    shutil.rmtree(settings.output_path / project_id, ignore_errors=True)
+
+    clips_db = get_clips_db()
+    for cid in [c_id for c_id, c in clips_db.items() if c.get("project_id") == project_id]:
+        del clips_db[cid]
+
     del videos[project_id]
+    delete_video_record(project_id)
     return {"message": "Project deleted"}

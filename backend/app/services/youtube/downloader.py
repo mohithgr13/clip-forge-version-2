@@ -1,8 +1,10 @@
 """ClipForge AI - YouTube Video Downloader Service (yt-dlp)."""
 import asyncio
 import json
+import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 from app.core.config import settings, ensure_system_tools_in_path
@@ -23,41 +25,74 @@ def _parse_last_json(stdout_text: str) -> dict:
     return {}
 
 
-def _find_best_subtitle(output_dir: Path) -> Optional[str]:
-    """Pick the best downloaded subtitle file (preferring English json3/vtt/srt)."""
+def _find_best_subtitle(output_dir: Path, preferred_lang: str = "en") -> Optional[str]:
+    """Pick the best downloaded subtitle file strictly matching requested subtitle language."""
+    pref = (preferred_lang or "en").strip().lower().split("-")[0]
+    if pref == "original":
+        return None
     candidates = []
     for ext_priority, ext in enumerate((".json3", ".vtt", ".srt")):
         for f in output_dir.glob(f"source*{ext}"):
             name_lower = f.name.lower()
-            is_en = ".en" in name_lower
-            candidates.append((0 if is_en else 1, ext_priority, str(f)))
+            parts = name_lower.split(".")
+            track_tag = parts[-2] if len(parts) >= 3 else ""
+            track_base = track_tag.split("-")[0]
+            if pref == "en":
+                if track_base != "en":
+                    continue
+                is_manual = track_tag == "en"
+                candidates.append((0 if is_manual else 1, ext_priority, str(f)))
+            else:
+                if track_base == pref:
+                    is_manual = track_tag == pref
+                    candidates.append((0 if is_manual else 1, ext_priority, str(f)))
     if not candidates:
         return None
     candidates.sort()
     return candidates[0][2]
 
 
+def _should_use_system_certs() -> bool:
+    """Use OS / configured SSL_CERT_FILE trust store instead of static certifi on Windows or custom-CA envs."""
+    return sys.platform == "win32" or bool(
+        os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+    )
+
+
+def _apply_ytdlp_runtime_flags(cmd: list[str], use_node: bool, use_system_certs: bool) -> list[str]:
+    """Attach JS runtime and strict system-CA flags without disabling TLS verification."""
+    if use_system_certs:
+        cmd.extend(["--compat-options", "no-certifi"])
+    if use_node:
+        cmd.extend(["--js-runtimes", "node", "--remote-components", "ejs:github"])
+    return cmd
+
+
 async def _try_fetch_subtitles(
     url: str,
     output_dir: Path,
     use_node: bool,
+    use_system_certs: bool,
+    subtitle_language: str = "en",
 ) -> Optional[str]:
-    """Best-effort fast fetch of English captions without risking video download failure."""
+    """Best-effort fast fetch of target-language captions (default English) without risking video download failure."""
+    pref = (subtitle_language or "en").strip().lower().split("-")[0]
+    if pref == "original":
+        return None
+    sub_langs = "en,en-US,en-GB" if pref == "en" else f"{pref}"
     output_template = str(output_dir / "source.%(ext)s")
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--skip-download",
-        "--write-auto-subs",
         "--write-subs",
-        "--sub-langs", "en-orig,en,en-US",
-        "--sub-format", "vtt/srt/json3",
+        "--sub-langs", sub_langs,
+        "--sub-format", "json3/vtt/srt",
         "--no-warnings",
         "-o", output_template,
         url,
     ]
-    if use_node:
-        cmd.extend(["--js-runtimes", "node", "--remote-components", "ejs:github"])
+    _apply_ytdlp_runtime_flags(cmd, use_node=use_node, use_system_certs=use_system_certs)
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -66,16 +101,17 @@ async def _try_fetch_subtitles(
             stderr=asyncio.subprocess.PIPE,
         )
         await asyncio.wait_for(proc.communicate(), timeout=20)
-        return _find_best_subtitle(output_dir)
+        return _find_best_subtitle(output_dir, preferred_lang=pref)
     except Exception:
-        return _find_best_subtitle(output_dir)
+        return _find_best_subtitle(output_dir, preferred_lang=pref)
 
 
 async def download_youtube_video(
     url: str,
     project_id: str,
-    max_duration_minutes: int = 60,
+    max_duration_minutes: int = 300,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    subtitle_language: str = "en",
 ) -> dict:
     """
     Download a public YouTube video using yt-dlp (720p H.264 MP4 preferred)
@@ -100,6 +136,7 @@ async def download_youtube_video(
     cmd = [
         "yt-dlp",
         "--no-playlist",
+        "--concurrent-fragments", "4",
         "--merge-output-format", "mp4",
         "-f", fmt,
         "--write-thumbnail",
@@ -112,8 +149,8 @@ async def download_youtube_video(
     ]
 
     use_node = shutil.which("node") is not None
-    if use_node:
-        cmd.extend(["--js-runtimes", "node", "--remote-components", "ejs:github"])
+    use_system_certs = _should_use_system_certs()
+    _apply_ytdlp_runtime_flags(cmd, use_node=use_node, use_system_certs=use_system_certs)
 
     if max_duration_minutes:
         cmd.insert(1, "--match-filter")
@@ -136,6 +173,15 @@ async def download_youtube_video(
                     progress_callback(round(2.0 + (pct * 0.07), 1), f"Downloading YouTube video ({pct:.0f}%)...")
 
     try:
+        sub_task = asyncio.create_task(
+            _try_fetch_subtitles(
+                url,
+                output_dir,
+                use_node=use_node,
+                use_system_certs=use_system_certs,
+                subtitle_language=subtitle_language,
+            )
+        )
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -149,13 +195,14 @@ async def download_youtube_video(
                 _read_stream(proc.stderr, stderr_lines, True),
                 proc.wait(),
             ),
-            timeout=600,
+            timeout=3600,
         )
 
         stdout_text = "\n".join(stdout_lines).strip()
         stderr_text = "\n".join(stderr_lines).strip()
 
         if proc.returncode != 0:
+            sub_task.cancel()
             if "is not a valid URL" in stderr_text or "Unsupported URL" in stderr_text:
                 raise ValueError(f"Invalid YouTube URL: {url}")
             if "Video unavailable" in stderr_text:
@@ -178,6 +225,7 @@ async def download_youtube_video(
                     break
 
         if not downloaded_file:
+            sub_task.cancel()
             raise ValueError(
                 f"Video was skipped or exceeds the {max_duration_minutes}-minute limit."
             )
@@ -190,7 +238,7 @@ async def download_youtube_video(
                 thumbnail = str(f)
                 break
 
-        subtitle_file = await _try_fetch_subtitles(url, output_dir, use_node)
+        subtitle_file = await sub_task
 
         return {
             "filepath": str(downloaded_file),
@@ -205,7 +253,7 @@ async def download_youtube_video(
         }
 
     except asyncio.TimeoutError:
-        raise RuntimeError("YouTube download timed out (10 min limit).")
+        raise RuntimeError("YouTube download timed out (60 min limit).")
     except (ValueError, RuntimeError):
         raise
     except Exception as e:

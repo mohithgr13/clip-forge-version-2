@@ -20,7 +20,7 @@ def _run_extract_audio(video_path: str, audio_path: str) -> str:
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=600
+            cmd, capture_output=True, text=True, timeout=1800
         )
         if result.returncode != 0:
             raise RuntimeError(f"FFmpeg audio extraction failed: {result.stderr[:500]}")
@@ -37,10 +37,12 @@ def _run_extract_audio(video_path: str, audio_path: str) -> str:
 
 
 async def extract_audio(video_path: str, project_id: str) -> str:
-    """Extract audio from video using FFmpeg without blocking the event loop."""
+    """Extract audio from video using FFmpeg without blocking the event loop (cached if present)."""
     output_dir = settings.upload_path / project_id
     output_dir.mkdir(parents=True, exist_ok=True)
     audio_path = str(output_dir / "audio.wav")
+    if os.path.exists(audio_path) and os.path.getsize(audio_path) > 4096:
+        return audio_path
     return await asyncio.to_thread(_run_extract_audio, video_path, audio_path)
 
 

@@ -60,20 +60,41 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "gemini"  # "openai" or "gemini"
     LLM_MODEL: str = "gemini-2.0-flash"
 
-    # Storage
+    # Storage & Database
     UPLOAD_DIR: str = "./uploads"
     OUTPUT_DIR: str = "./outputs"
-    MAX_UPLOAD_SIZE_MB: int = 500
+    SQLITE_DB_PATH: str = "./clipforge.db"
+    MAX_UPLOAD_SIZE_MB: int = 4096
 
-    # Whisper
-    WHISPER_MODEL_SIZE: str = "tiny"
+    # Whisper & Transcription Parallelism
+    WHISPER_MODEL_SIZE: str = "small"
     WHISPER_DEVICE: str = "cpu"
     WHISPER_COMPUTE_TYPE: str = "int8"
+    WHISPER_CHUNK_SECONDS: int = 70
+    WHISPER_CHUNK_OVERLAP_SECONDS: float = 2.0
+    WHISPER_SCOUT_MODEL: str = "base"  # Fast acoustic language-boundary scout
+    TRANSCRIPTION_WORKERS: int = 0     # 0 = auto-tune to CPU cores/RAM
+    DEFAULT_SUBTITLE_LANGUAGE: str = "en"
+
+    # Hardware Acceleration & Parallel Render Pool
+    FFMPEG_HW_ENCODER: str = "auto"    # auto | h264_nvenc | h264_qsv | h264_amf | h264_mf | libx264
+    FFMPEG_HW_DECODE: str = "auto"
+    RENDER_WORKERS: int = 0            # 0 = auto-tune safely from hardware profile
+    QUEUE_MAX_CONCURRENT_JOBS: int = 2
+
+    # Live Stream Rolling Windows
+    LIVE_WINDOW_SECONDS: int = 35
+    LIVE_OVERLAP_SECONDS: int = 6
 
     # Processing
     MAX_CLIP_DURATION: int = 60
     MIN_CLIP_DURATION: int = 15
     DEFAULT_CLIPS_COUNT: int = 5
+    DELETE_SOURCE_AFTER_CLIPPING: bool = False
+
+    # Admin & Activity Tracking
+    ADMIN_EMAILS: str = ""
+    ACTIVE_USER_WINDOW_SECONDS: int = 300  # 5 minutes
 
     class Config:
         env_file = ".env"
@@ -89,6 +110,12 @@ class Settings(BaseSettings):
     def output_path(self) -> Path:
         p = Path(self.OUTPUT_DIR)
         p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def db_path(self) -> Path:
+        p = Path(self.SQLITE_DB_PATH)
+        p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
 

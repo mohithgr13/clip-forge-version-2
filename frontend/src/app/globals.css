@@ -1,0 +1,176 @@
+@import "tailwindcss";
+
+/* ── Custom Scrollbar ── */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(20, 22, 16, 0.18);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(20, 22, 16, 0.32);
+}
+
+/* ── Animation Keyframes ── */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pulse-glow {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.78;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes gradient-shift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-6px) rotate(1.5deg);
+  }
+}
+
+/* ── Utility Classes ── */
+.gradient-text {
+  background: linear-gradient(135deg, #b8e61e 0%, #7cb305 55%, #487d00 100%);
+  background-size: 200% 200%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: gradient-shift 5s ease infinite;
+}
+
+.gradient-text-dark {
+  background: linear-gradient(135deg, #e7ff6e 0%, #d4fa4a 55%, #9fd81f 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.cf-app-shell {
+  min-height: 100vh;
+  display: flex;
+  background-color: #11120e;
+  color: #141611;
+}
+
+.cf-main-canvas {
+  flex: 1;
+  min-width: 0;
+  background:
+    radial-gradient(ellipse 64% 38% at 56% -4%, rgba(28, 31, 20, 0.16) 0%, rgba(244, 241, 232, 0) 70%),
+    linear-gradient(165deg, #f7f4ec 0%, #f1ede2 52%, #e9e4d5 100%);
+  color: #141611;
+}
+
+@media (min-width: 1024px) {
+  .cf-main-canvas {
+    border-top-left-radius: 30px;
+    border-bottom-left-radius: 30px;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.28);
+  }
+}
+
+.cf-card {
+  background: rgba(252, 250, 245, 0.94);
+  border: 1px solid rgba(20, 22, 16, 0.08);
+  box-shadow: 0 12px 30px -14px rgba(24, 26, 18, 0.12);
+}
+
+.cf-subcard {
+  background: #f1ede1;
+  border: 1px solid rgba(20, 22, 16, 0.07);
+}
+
+.cf-dark-card {
+  background:
+    radial-gradient(circle at 78% 36%, rgba(212, 250, 74, 0.22) 0%, rgba(212, 250, 74, 0.04) 38%, transparent 65%),
+    radial-gradient(circle at 18% 85%, rgba(163, 214, 43, 0.12) 0%, transparent 50%),
+    linear-gradient(135deg, #12130e 0%, #191b13 60%, #11120e 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 20px 40px -18px rgba(10, 12, 8, 0.55);
+}
+
+.cf-lime-btn {
+  background: linear-gradient(135deg, #ddff5c 0%, #cef53a 100%);
+  color: #12130e;
+  box-shadow: 0 10px 24px -8px rgba(190, 236, 38, 0.55);
+  transition: transform 0.2s ease, box-shadow 0.2s ease, filter 0.2s ease;
+}
+.cf-lime-btn:hover {
+  filter: brightness(1.03);
+  transform: translateY(-1px);
+  box-shadow: 0 14px 28px -8px rgba(190, 236, 38, 0.72);
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.45s ease-out forwards;
+}
+
+.animate-slide-up {
+  animation: slideUp 0.5s ease-out forwards;
+}
+
+.animate-pulse-glow {
+  animation: pulse-glow 4s ease-in-out infinite;
+}
+
+.animate-float-slow {
+  animation: floatSlow 5.5s ease-in-out infinite;
+}
+
+/* ── Base ── */
+body {
+  background-color: #11120e;
+  color: #141611;
+  font-family: "Plus Jakarta Sans", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Selection */
+::selection {
+  background: rgba(212, 250, 74, 0.45);
+  color: #12130e;
+}
