@@ -57,7 +57,7 @@ const PIPELINE_STEPS: Step[] = [
   {
     id: 'analyze',
     name: 'AI Context & Hook Detection',
-    desc: 'Deep learning semantic analysis to score viral potential (0-100)',
+    desc: 'Context and retention estimates for the strongest highlights',
     icon: Brain,
     statusKey: 'analyzing',
   },

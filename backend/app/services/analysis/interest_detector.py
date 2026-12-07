@@ -14,13 +14,20 @@ Produces calibrated Engagement Potential Scores (0-100) across 6 dimensions:
 import asyncio
 import hashlib
 import json
+import logging
 import re
+import time
 import wave
+from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from app.core.config import settings
+from app.services.analysis.media_context import identify_speakers, sample_scene_cuts
+from app.services.analysis.retention import apply_retention_rubric
 
 # Bounded chunk analysis cache (keyed by transcript digest + duration/max params) to avoid repeating identical analysis
+logger = logging.getLogger(__name__)
+
 _ANALYSIS_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 
 
@@ -83,6 +90,7 @@ _DANGLING_START_RE = re.compile(
     r"yeah so|or maybe)\b",
     re.I,
 )
+_ABBREVIATION_RE = re.compile(r"(?:\b(?:dr|mr|mrs|ms|prof|sr|jr|vs|e\.g|i\.e)\.|\b[A-Z]\.)$", re.I)
 _TRAILING_INCOMPLETE_RE = re.compile(
     r"\b(and|but|so|because|or|if|when|while|although|though|that|which|with|to|of)\s*$",
     re.I,
@@ -132,46 +140,72 @@ def _window_energy_dynamics(
     return min(2.0, max(0.2, 0.6 * min(peak_ratio, 2.5) + 1.2 * min(contrast, 1.0)))
 
 
+def _ends_sentence(text: str) -> bool:
+    ending = text.rstrip(" \"'”’»)]}")
+    return (
+        ending.endswith((".", "!", "?", "。", "！", "？", "।", "॥"))
+        and not ending.endswith("...")
+        and not _ABBREVIATION_RE.search(ending)
+    )
+
+
 def _merge_to_sentences(segments: List[Dict]) -> List[Dict]:
-    """Merge tiny Whisper/caption fragments into complete natural sentence/turn units."""
-    if not segments:
-        return []
-    merged: List[Dict] = []
-    buf_texts: List[str] = []
-    buf_start: Optional[float] = None
-    buf_end: float = 0.0
-
-    for idx, seg in enumerate(segments):
-        txt = re.sub(r"\s+", " ", (seg.get("text") or "")).strip()
-        if not txt:
+    """Build timed sentences from speech fragments, using word times when available."""
+    fragments: List[Dict] = []
+    for segment in segments:
+        text = " ".join((segment.get("text") or "").split())
+        if not text:
             continue
-        s_t = float(seg.get("start", 0.0))
-        e_t = float(seg.get("end", s_t + 0.5))
-
-        if buf_start is None:
-            buf_start = s_t
-        buf_texts.append(txt)
-        buf_end = max(buf_end, e_t)
-
-        joined = " ".join(buf_texts)
-        word_cnt = len(joined.split())
-        next_gap = (
-            float(segments[idx + 1]["start"]) - e_t
-            if idx + 1 < len(segments)
-            else 99.0
-        )
-        ends_sentence = txt.endswith((".", "!", "?", "\"", "”"))
-
-        if ends_sentence or next_gap >= 1.1 or word_cnt >= 24 or idx == len(segments) - 1:
-            merged.append({
-                "start": round(buf_start, 3),
-                "end": round(max(buf_start + 0.3, buf_end), 3),
-                "text": joined,
+        words = segment.get("words") or []
+        tokens = [str(word.get("word") or "").strip() for word in words]
+        if not words or " ".join(tokens) != text:
+            fragments.append({
+                "start": segment["start"], "end": segment["end"], "text": text,
+                "speaker": segment.get("speaker"), "speaker_turn": segment.get("speaker_turn"),
             })
-            buf_texts = []
-            buf_start = None
+            continue
 
-    return merged
+        first = 0
+        for index, token in enumerate(tokens):
+            speaker = words[first].get("speaker") or segment.get("speaker")
+            next_speaker = words[index + 1].get("speaker") if index + 1 < len(words) else None
+            turn = bool(speaker and next_speaker and speaker != next_speaker)
+            if index == len(tokens) - 1 or _ends_sentence(token) or turn:
+                fragments.append({
+                    "start": segment["start"] if first == 0 else words[first]["start"],
+                    "end": segment["end"] if index == len(tokens) - 1 else words[index]["end"],
+                    "text": " ".join(tokens[first : index + 1]),
+                    "speaker": speaker,
+                    "speaker_turn": segment.get("speaker_turn") if first == 0 else None,
+                })
+                first = index + 1
+
+    fragments.sort(key=lambda fragment: fragment["start"])
+    sentences: List[Dict] = []
+    parts: List[str] = []
+    start = end = 0.0
+    speaker = None
+    for index, fragment in enumerate(fragments):
+        text = fragment["text"]
+        if not parts:
+            start, end = fragment["start"], fragment["end"]
+            speaker = fragment.get("speaker")
+        else:
+            end = max(end, fragment["end"])
+        parts.append(text)
+
+        last = index + 1 == len(fragments)
+        following = fragments[index + 1] if not last else {}
+        pause = not last and following["start"] - end >= 1.1
+        turn = following.get("speaker_turn") or (
+            speaker and following.get("speaker") and following["speaker"] != speaker
+        )
+        dangling = _TRAILING_INCOMPLETE_RE.search(text.rstrip(".,!?"))
+        if last or _ends_sentence(text) or ((pause or turn) and not dangling):
+            sentences.append({"start": start, "end": end, "text": " ".join(parts), "speaker": speaker})
+            parts = []
+
+    return sentences
 
 
 def _score_window(
@@ -247,7 +281,7 @@ def _score_window(
     shareability = 3.0 + funny_hits * 2.2 + powerful_hits * 2.0 + surprise_hits * 1.5 + info_hits * 1.1 + (1.0 if has_arc else 0.0)
     shareability = max(1.0, min(10.0, shareability))
 
-    # Calibrated 0-100 Engagement Potential (strictly probabilistic estimate, never a guarantee)
+    # Local ranking signal. This is not calibrated to real viewer behavior.
     weighted_10 = (
         hook * 0.22
         + emotional * 0.18
@@ -293,7 +327,7 @@ def _score_window(
 
     reasoning = (
         f"Selected for {'; '.join(reasons[:3])}. "
-        "(Estimated engagement potential—not a guarantee of virality.)"
+        "(Local editorial estimate.)"
     )
 
     return {
@@ -312,13 +346,12 @@ def _score_window(
 
 
 def _build_clip_windows(
-    segments: List[Dict],
+    sentences: List[Dict],
     min_duration: int,
     max_duration: int,
     audio_path: Optional[str] = None,
 ) -> List[Dict]:
     """Build context-preserving candidate windows using narrative sentence units."""
-    sentences = _merge_to_sentences(segments)
     if not sentences:
         return []
 
@@ -331,118 +364,64 @@ def _build_clip_windows(
     )
 
     candidates: List[Dict] = []
-    n = len(sentences)
-
-    for i in range(n):
-        # Skip starting on greeting filler if more sentences remain to start cleanly
-        if _GREETING_FILLER_RE.match(sentences[i]["text"]) and i + 1 < n and sentences[-1]["end"] - sentences[i + 1]["start"] >= effective_min:
+    for index, sentence in enumerate(sentences):
+        if _GREETING_FILLER_RE.match(sentence["text"]) and index + 1 < len(sentences):
             continue
-
-        start_idx = i
-        # Pull previous setup sentence back if opener starts mid-thought and stays within max_duration
-        if _DANGLING_START_RE.match(sentences[i]["text"]) and i > 0:
-            prev_span = sentences[i]["end"] - sentences[i - 1]["start"]
-            if prev_span <= max_duration:
-                start_idx = i - 1
-
-        window_start = sentences[start_idx]["start"]
-        for j in range(i, n):
-            window_end = sentences[j]["end"]
-            dur = window_end - window_start
-
-            if dur < effective_min and j < n - 1:
+        first = index - 1 if index and _DANGLING_START_RE.match(sentence["text"]) else index
+        start = sentences[first]["start"]
+        next_length = effective_min
+        stride = max(3.0, (max_duration - effective_min) / 3.0)
+        for last in range(index, len(sentences)):
+            end = sentences[last]["end"]
+            length = end - start
+            if length > max_duration:
+                break
+            if length < 3 or (length < next_length and last + 1 < len(sentences)):
                 continue
-            if dur > max_duration and j > start_idx:
-                window_end = sentences[j - 1]["end"]
-                dur = window_end - window_start
-                end_idx = j - 1
-            else:
-                end_idx = j
-
-            win_sents = sentences[start_idx : end_idx + 1]
-            # Extend once more if ending is incomplete and fits inside max_duration
-            if (
-                end_idx + 1 < n
-                and _TRAILING_INCOMPLETE_RE.search(win_sents[-1]["text"].rstrip(".,!?"))
-                and (sentences[end_idx + 1]["end"] - window_start) <= max_duration
-            ):
-                continue
-
-            if dur >= 3.0 and win_sents:
-                text = " ".join(s["text"] for s in win_sents).strip()
-                scores = _score_window(win_sents, dur, rms_env, hop_sec)
-                candidates.append({
-                    "start_time": round(window_start, 2),
-                    "end_time": round(win_sents[-1]["end"], 2),
-                    "duration": round(win_sents[-1]["end"] - window_start, 2),
-                    "text": text,
-                    **scores,
-                })
-            break
+            window = sentences[first : last + 1]
+            candidates.append({
+                "start_time": start, "end_time": end, "duration": length,
+                "text": " ".join(part["text"] for part in window),
+                "hook_quote": window[0]["text"],
+                **_score_window(window, length, rms_env, hop_sec),
+            })
+            next_length = length + stride
 
     return candidates
 
 
-def _build_duration_fallback_windows(
-    duration: float,
-    min_duration: int,
-    max_duration: int,
-    max_clips: int,
-) -> List[Dict]:
-    """Fallback visual/time-slice windows when audio lacks speech."""
-    if duration <= 0:
-        return []
-
-    clip_len = min(max_duration, max(min_duration, 30))
-    if duration <= clip_len:
-        return [{
-            "start_time": 0.0,
-            "end_time": round(duration, 2),
-            "duration": round(duration, 2),
-            "title": "Featured Visual Highlight",
-            "description": "Full highlight sequence extracted from video.",
-            "category": "informative",
-            "engagement_score": 55.0,
-            "hook_strength": 5.5,
-            "emotional_intensity": 5.0,
-            "curiosity": 5.0,
-            "story_completeness": 7.0,
-            "visual_engagement": 6.0,
-            "shareability": 5.0,
-            "surprise_factor": 5.0,
-            "information_value": 5.5,
-            "transcript_excerpt": "",
-            "reasoning": "Sparse-speech visual highlight covering full compact video.",
-        }]
-
-    step = max(clip_len, duration / max(max_clips, 1))
+def _build_duration_fallback_windows(duration, min_duration, max_duration, max_clips, scene_cuts):
+    """Keep visual-only support. Prefer complete detected shots when available."""
+    scene_edges = [0.0, *scene_cuts, duration]
+    min_length = min(duration, min_duration)
     windows = []
-    t = 0.0
-    idx = 1
-    while t + 5.0 < duration and len(windows) < max_clips:
-        end_t = min(duration, t + clip_len)
-        windows.append({
-            "start_time": round(t, 2),
-            "end_time": round(end_t, 2),
-            "duration": round(end_t - t, 2),
-            "title": f"Visual Highlight #{idx}",
-            "description": "Visual highlight segment sampled across video pacing.",
-            "category": "thrilling" if idx == 1 else "informative",
-            "engagement_score": round(max(42.0, 66.0 - (idx - 1) * 3.5), 1),
-            "hook_strength": 5.5,
-            "emotional_intensity": 5.0,
-            "curiosity": 5.0,
-            "story_completeness": 6.0,
-            "visual_engagement": 6.5,
-            "shareability": 5.0,
-            "surprise_factor": 5.0,
-            "information_value": 5.5,
-            "transcript_excerpt": "",
-            "reasoning": "Visual highlight sampled cleanly (sparse/non-speech audio).",
-        })
-        t += step
-        idx += 1
-    return windows
+    start = 0.0
+    for edge in scene_edges[1:]:
+        if min_length <= edge - start <= max_duration:
+            windows.append((start, edge))
+            start = edge
+        elif edge - start > max_duration:
+            start = edge
+        if len(windows) >= max_clips:
+            break
+
+    if not windows:
+        length = min(duration, max_duration, max(min_duration, 30))
+        step = max(length, duration / max(1, max_clips))
+        for index in range(max_clips):
+            start = index * step
+            if duration - start >= min_length:
+                windows.append((start, min(duration, start + length)))
+
+    return [
+        {
+            "start_time": start, "end_time": end, "title": f"Visual Highlight #{index}",
+            "description": "Visual candidate from a source without timed speech.",
+            "category": "informative", "engagement_score": 0.0,
+            "reasoning": "Video-only selection. No spoken hook or retention estimate.",
+        }
+        for index, (start, end) in enumerate(windows, 1)
+    ]
 
 
 async def analyze_with_llm(
@@ -450,6 +429,8 @@ async def analyze_with_llm(
     max_clips: int,
     min_duration: int,
     max_duration: int,
+    *,
+    scene_cuts=(),
 ) -> List[Dict]:
     """Use LLM (Gemini or OpenAI) across overlapping transcript chunks so no part of long videos is dropped."""
     if not (
@@ -458,37 +439,38 @@ async def analyze_with_llm(
     ):
         return []
 
-    timestamped_lines = [f"[{s['start']:.1f}s - {s['end']:.1f}s] {s['text']}" for s in segments]
-
-    # Partition full transcript into ~9,500-char chunks with ~1,500-char overlap
-    chunks: List[str] = []
-    cur_lines: List[str] = []
-    cur_len = 0
-    for line in timestamped_lines:
-        cur_lines.append(line)
-        cur_len += len(line) + 1
-        if cur_len >= 9500:
-            chunks.append("\n".join(cur_lines))
-            # Retain last ~15 lines for context continuity
-            cur_lines = cur_lines[-15:]
-            cur_len = sum(len(x) + 1 for x in cur_lines)
-    if cur_lines:
-        tail = "\n".join(cur_lines)
-        if not chunks or tail != chunks[-1]:
-            chunks.append(tail)
+    # Cover the complete recording. Include shared setup/payoff between chunks.
+    chunks = []
+    lines = []
+    size = 0
+    for index, sentence in enumerate(segments):
+        speaker = f" [{sentence['speaker']}]" if sentence.get("speaker") else ""
+        gap = sentence["start"] - segments[index - 1]["end"] if index else 0
+        pause = f" [pause {gap:.1f}s]" if gap >= 0.65 else ""
+        line = f"[{sentence['start']:.3f}s - {sentence['end']:.3f}s]{speaker}{pause} {sentence['text']}"
+        lines.append((sentence["start"], sentence["end"], line))
+        size += len(line) + 1
+        if size >= 14000:
+            chunks.append(lines)
+            cutoff = sentence["end"] - max_duration
+            overlap = []
+            size = 0
+            for entry in reversed(lines[-35:]):
+                added = len(entry[2]) + 1
+                if entry[1] < cutoff or size + added > 4000:
+                    break
+                overlap.append(entry)
+                size += added
+            lines = list(reversed(overlap))
+    if lines and (not chunks or lines[-1] != chunks[-1][-1]):
+        chunks.append(lines)
 
     per_chunk_max = max(2, max_clips)
     all_llm: List[Dict] = []
 
-    if len(chunks) <= 24:
-        selected_chunks = chunks
-    else:
-        step = len(chunks) / 24
-        selected_chunks = [chunks[int(i * step)] for i in range(24)]
-
-    sem = asyncio.Semaphore(4)
-
-    async def _analyze_chunk(chunk_text: str) -> List[Dict]:
+    async def _analyze_chunk(chunk: list) -> Optional[List[Dict]]:
+        chunk_text = "\n".join(line for _, _, line in chunk)
+        relevant_scenes = [time for time in scene_cuts if chunk[0][0] <= time <= chunk[-1][1]]
         prompt = f"""You are a senior short-form story editor and engagement analyst.
 Analyze the ENTIRE conversation transcript below and find up to {per_chunk_max} genuinely compelling, self-contained moments for TikTok, Reels, and Shorts.
 
@@ -497,10 +479,15 @@ TRANSCRIPT (timestamps in seconds):
 
 STRICT SELECTION RULES:
 - Duration MUST be between {min_duration} and {max_duration} seconds.
-- Use exact start_time and end_time in SECONDS matching sentence boundaries. Never cut mid-sentence or leave a clip ending on an unresolved "and/but/so".
-- Include setup context before key payoffs, twists, punchlines, or emotional peaks.
-- Do NOT select random filler or greetings.
-- Score honestly on engagement potential (never promise guaranteed virality).
+- Use the start of the first transcript line and the end of the last transcript line. Do not invent a timestamp inside a line.
+- Include the full question and answer, explanation and example, or setup and payoff. Start early enough to establish who or what is being discussed. Keep a follow-up sentence when it finishes the speaker's point.
+- A line like "let me give you an example" is setup. Include the actual example and what it demonstrates.
+- Read the lines on both sides of a proposed cut. Reject a moment if the needed setup or conclusion is outside this excerpt or cannot fit within the duration limit.
+- Look for surprise, humor, emotional reactions, debatable opinions, unusual facts, twists, strong storytelling, education, compelling answers, dramatic moments, and relatable experiences. Judge the meaning in context.
+- Describe why the original opening catches attention by 3 seconds, creates curiosity by 5 seconds, sustains interest in the middle, and delivers a payoff. Consider why people might discuss or share it.
+- Mark a dependent opener, missing context, or unfinished ending with "context_complete": false.
+- Suggest a brief hook overlay only if supported by the excerpt. Quote the strongest spoken line verbatim, even if it occurs later. Do not invent dialogue or claim the quote was spoken first. Original dialogue stays in chronological order.
+- Skip filler, greetings, and clips that stop before an answer, reveal, or conclusion. Ratings are editorial estimates, not audience statistics.
 
 Respond ONLY with a valid JSON array:
 [
@@ -509,7 +496,14 @@ Respond ONLY with a valid JSON array:
     "end_time": <float seconds>,
     "title": "<concise catchy headline>",
     "category": "<thrilling|funny|emotional|surprising|informative|powerful|hook>",
-    "engagement_score": <0-100>,
+    "context_complete": <true or false>,
+    "hook_quote": "<verbatim line already in the selected transcript, or empty>",
+    "hook_suggestion": "<optional short verbatim overlay, without quotation marks>",
+    "keywords": ["<up to five important individual words spoken in this exact range>"],
+    "editorial_ratings": {{
+      "audience_interest": <0-10>, "context": <0-10>, "entertainment": <0-10>,
+      "phases": {{"first_3_seconds": <0-10>, "first_5_seconds": <0-10>, "middle": <0-10>, "ending": <0-10>}}
+    }},
     "hook_strength": <0-10>,
     "emotional_intensity": <0-10>,
     "curiosity": <0-10>,
@@ -519,20 +513,53 @@ Respond ONLY with a valid JSON array:
     "reasoning": "<1-2 sentences explaining why the opener, context arc, and ending work>"
   }}
 ]"""
-        async with sem:
-            try:
-                if settings.LLM_PROVIDER == "gemini" and settings.GOOGLE_API_KEY:
-                    return await _call_gemini(prompt)
-                return await _call_openai(prompt)
-            except Exception as e:
-                print(f"LLM chunk analysis failed, continuing/falling back: {e}")
-                return []
+        provider = _call_gemini if settings.LLM_PROVIDER == "gemini" and settings.GOOGLE_API_KEY else _call_openai
+        try:
+            return await asyncio.wait_for(provider(prompt), timeout=settings.CLIP_AI_REQUEST_TIMEOUT_SECONDS)
+        except Exception as error:
+            response = getattr(error, "response", None)
+            status = f" (HTTP {response.status_code})" if response is not None else ""
+            logger.warning("LLM chunk analysis failed: %s%s", type(error).__name__, status)
+            return None
 
-    chunk_results = await asyncio.gather(*(_analyze_chunk(ct) for ct in selected_chunks))
-    for res in chunk_results:
-        all_llm.extend(res)
+    # Schedule the next chapter as soon as a worker is free.
+    pending = iter(enumerate(chunks))
+    results_by_chapter = {}
+    failed = False
+
+    async def worker():
+        nonlocal failed
+        while not failed:
+            item = next(pending, None)
+            if item is None:
+                return
+            index, chapter = item
+            results = await _analyze_chunk(chapter)
+            if results is None:
+                failed = True
+                return
+            results_by_chapter[index] = results
+
+    await asyncio.gather(*(worker() for _ in range(min(4, len(chunks)))))
+    if failed:
+        return []
+    for index in sorted(results_by_chapter):
+        all_llm.extend(results_by_chapter[index])
 
     return all_llm
+
+
+def _parse_candidate_response(text):
+    """Read a JSON array even when the provider wraps it in a Markdown fence."""
+    decoder = json.JSONDecoder()
+    for marker in re.finditer(r"\[", text or ""):
+        try:
+            result, _ = decoder.raw_decode(text, marker.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, list) and all(isinstance(item, dict) and "start_time" in item for item in result):
+            return result
+    return []
 
 
 async def _call_gemini(prompt: str) -> List[Dict]:
@@ -548,9 +575,9 @@ async def _call_gemini(prompt: str) -> List[Dict]:
             },
         )
         resp.raise_for_status()
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        m = re.search(r"\[.*\]", text, re.DOTALL)
-        return json.loads(m.group()) if m else []
+        parts = resp.json()["candidates"][0]["content"]["parts"]
+        text = "\n".join(part.get("text", "") for part in parts if not part.get("thought"))
+        return _parse_candidate_response(text)
 
 
 async def _call_openai(prompt: str) -> List[Dict]:
@@ -568,13 +595,7 @@ async def _call_openai(prompt: str) -> List[Dict]:
         )
         resp.raise_for_status()
         text = resp.json()["choices"][0]["message"]["content"]
-        m = re.search(r"\[.*\]", text, re.DOTALL)
-        return json.loads(m.group()) if m else []
-
-
-def _extract_excerpt(segments: List[Dict], start: float, end: float) -> str:
-    parts = [s["text"] for s in segments if s["end"] > start and s["start"] < end]
-    return " ".join(parts).strip()
+        return _parse_candidate_response(text)
 
 
 def _text_similarity(a: str, b: str) -> float:
@@ -629,6 +650,11 @@ async def analyze_transcript(
     categories: Optional[List[str]] = None,
     audio_path: Optional[str] = None,
     video_path: Optional[str] = None,
+    *,
+    pre_roll: float = 0.0,
+    post_roll: float = 0.0,
+    persist_analysis: bool = False,
+    timing: Optional[Dict[str, Any]] = None,
 ) -> List[Dict]:
     """
     Identify, score (0-100 across 6 dimensions), and quality-filter top clip candidates.
@@ -636,12 +662,19 @@ async def analyze_transcript(
     with deterministic digest caching to prevent duplicate segment analysis.
     """
     segments = transcript.get("segments", [])
-    effective_duration = float(duration or (segments[-1]["end"] if segments else 0))
+    sentences = _merge_to_sentences(segments)
+    effective_duration = float(duration or max((sentence["end"] for sentence in sentences), default=0))
 
     sig_payload = json.dumps(
         {
-            "segs": [(s.get("start"), s.get("end"), s.get("text")) for s in segments],
-            "dur": round(effective_duration, 1),
+            "version": 2,
+            "sentences": sentences,
+            "provider": settings.LLM_PROVIDER,
+            "model": settings.LLM_MODEL,
+            "enabled": bool(settings.GOOGLE_API_KEY or settings.OPENAI_API_KEY),
+            "padding": [pre_roll, post_roll],
+            "video": video_path or "",
+            "dur": effective_duration,
             "min": min_duration,
             "max": max_duration,
             "n": max_clips,
@@ -652,29 +685,58 @@ async def analyze_transcript(
         ensure_ascii=False,
     )
     cache_key = hashlib.sha1(sig_payload.encode("utf-8", errors="ignore")).hexdigest()
-    if cache_key in _ANALYSIS_CACHE:
-        return [dict(item) for item in _ANALYSIS_CACHE[cache_key]]
+    stored = transcript.setdefault("clip_analysis_cache", {}) if persist_analysis else {}
+    cached = stored.get(cache_key, _ANALYSIS_CACHE.get(cache_key))
+    if cached is not None:
+        if timing is not None:
+            timing.update(analysis_cache_hit=True, clip_selection_ms=0.0, boundary_validation_ms=0.0)
+        return [dict(item) for item in cached]
 
-    llm_candidates = await analyze_with_llm(segments, max_clips, min_duration, max_duration) if segments else []
+    from app.services.clipping.quality_checker import validate_and_repair_candidates
+
+    (speaker_segments, speaker_basis), scene_cuts = await asyncio.gather(
+        asyncio.to_thread(identify_speakers, segments, audio_path),
+        asyncio.to_thread(sample_scene_cuts, video_path, effective_duration),
+    )
+    if speaker_basis:
+        sentences = _merge_to_sentences(speaker_segments)
+    boundary_options = dict(
+        media_duration=effective_duration, pre_roll=pre_roll, post_roll=post_roll, scene_cuts=scene_cuts
+    )
+    boundary_ms = 0.0
+
+    def repair(proposals):
+        nonlocal boundary_ms
+        started = time.perf_counter()
+        try:
+            return validate_and_repair_candidates(proposals, sentences, min_duration, max_duration, **boundary_options)
+        finally:
+            boundary_ms += (time.perf_counter() - started) * 1000
+
+    llm_candidates = await analyze_with_llm(
+        sentences, max_clips, min_duration, max_duration, scene_cuts=scene_cuts
+    ) if sentences else []
     all_candidates: List[Dict] = []
 
     valid_cats = {"thrilling", "funny", "emotional", "surprising", "informative", "powerful", "hook"}
 
     if llm_candidates:
-        for c in llm_candidates:
-            start = max(0.0, float(c.get("start_time", 0)))
-            end = float(c.get("end_time", start + min_duration))
-            if effective_duration > 0:
-                end = min(effective_duration, end)
-            if end - start < 2.0:
+        for candidate in llm_candidates:
+            if not isinstance(candidate, dict) or candidate.get("context_complete") is False:
+                continue
+            c = dict(candidate)
+            try:
+                start = float(c["start_time"])
+                end = float(c["end_time"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not isfinite(start) or not isfinite(end) or end <= start:
                 continue
             cat = str(c.get("category", "informative")).lower()
             if cat not in valid_cats:
                 cat = "informative"
-            excerpt = _extract_excerpt(segments, start, end)
-            c["start_time"] = round(start, 2)
-            c["end_time"] = round(end, 2)
-            c["duration"] = round(end - start, 2)
+            c["start_time"] = start
+            c["end_time"] = end
             c["category"] = cat
             c.setdefault("curiosity", 7.0)
             c.setdefault("story_completeness", 7.5)
@@ -682,35 +744,43 @@ async def analyze_transcript(
             c.setdefault("shareability", 7.0)
             c.setdefault("surprise_factor", c.get("curiosity", 6.5))
             c.setdefault("information_value", 6.5)
-            c["transcript_excerpt"] = excerpt
             c["description"] = c.get("reasoning") or "Contextual narrative pick analyzed across full transcript."
             c["reasoning"] = c.get("reasoning") or c["description"]
             all_candidates.append(c)
 
-    if not all_candidates and segments:
+    all_candidates = repair(all_candidates)
+
+    if len(all_candidates) < max_clips and sentences:
         heuristic_candidates = _build_clip_windows(
-            segments, min_duration, max_duration, audio_path=audio_path
+            sentences, min_duration, max_duration, audio_path=audio_path
         )
-        for c in heuristic_candidates:
-            c["title"] = _generate_title(c.get("text", ""))
+        reserves = repair(heuristic_candidates)
+        for c in reserves:
+            c["title"] = _generate_title(c["transcript_excerpt"])
             c["description"] = (
                 f"{c.get('category', 'highlight').capitalize()} moment • "
                 f"{round(c['duration'])}s complete arc • Engagement potential {c['engagement_score']}/100"
             )
-            c["transcript_excerpt"] = c.get("text", "")
-            all_candidates.append(c)
 
-    if not all_candidates and effective_duration > 0:
-        all_candidates = _build_duration_fallback_windows(
-            effective_duration, min_duration, max_duration, max_clips
+        all_candidates.extend(reserves)
+
+    if not sentences and effective_duration > 0:
+        all_candidates = repair(
+            _build_duration_fallback_windows(effective_duration, min_duration, max_duration, max_clips, scene_cuts)
         )
 
-    # Pre-render Quality Check & Repair on candidates before dedup/selection
-    from app.services.clipping.quality_checker import validate_and_repair_candidates
-    all_candidates = validate_and_repair_candidates(
-        all_candidates, segments, min_duration=min_duration, max_duration=max_duration
-    )
-
+    selection_started = time.perf_counter()
+    for candidate in all_candidates:
+        if not isinstance(candidate.get("title"), str) or not candidate["title"].strip():
+            candidate["title"] = _generate_title(candidate["transcript_excerpt"])
+        if not isinstance(candidate.get("reasoning"), str):
+            candidate["reasoning"] = ""
+        if not isinstance(candidate.get("description"), str):
+            candidate["description"] = candidate["reasoning"]
+        apply_retention_rubric(candidate, scene_cuts=scene_cuts)
+        candidate["editorial"]["speaker_evidence"] = speaker_basis
+        if not sentences:
+            candidate["editorial"].update(score_basis="visual_only", retention_phases={})
     all_candidates = _deduplicate_candidates(all_candidates)
 
     if categories:
@@ -721,7 +791,21 @@ async def analyze_transcript(
 
     all_candidates.sort(key=lambda x: x.get("engagement_score", 0), reverse=True)
     top_results = all_candidates[:max_clips]
+    if timing is not None:
+        timing.update(
+            analysis_cache_hit=False,
+            boundary_validation_ms=round(boundary_ms, 1),
+            clip_selection_ms=round((time.perf_counter() - selection_started) * 1000, 1),
+        )
     if len(_ANALYSIS_CACHE) > 64:
         _ANALYSIS_CACHE.clear()
-    _ANALYSIS_CACHE[cache_key] = [dict(item) for item in top_results]
+    # Local fallback during an API outage should not hide a recovered provider on retry.
+    if not sentences or not (settings.GOOGLE_API_KEY or settings.OPENAI_API_KEY) or any(
+        item["editorial"]["score_basis"] == "model_estimate" for item in top_results
+    ):
+        _ANALYSIS_CACHE[cache_key] = [dict(item) for item in top_results]
+        if persist_analysis and top_results:
+            stored[cache_key] = _ANALYSIS_CACHE[cache_key]
+            if len(stored) > 4:
+                del stored[next(iter(stored))]
     return top_results

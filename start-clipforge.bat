@@ -37,8 +37,8 @@ if %errorlevel%==0 (
     start "ClipForge Backend (Port 8000)" /D "%BACKEND_DIR%" cmd /k ""%PYTHON_EXE%" -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
 )
 
-:: Install frontend dependencies on first run if node_modules is missing
-if not exist "%FRONTEND_DIR%\node_modules" (
+:: Install frontend dependencies on first run if node_modules or next binary is missing
+if not exist "%FRONTEND_DIR%\node_modules\.bin\next.cmd" (
     echo [INFO] Installing frontend packages for first-time setup...
     pushd "%FRONTEND_DIR%"
     call npm install
@@ -72,7 +72,8 @@ if %errorlevel%==0 (
     echo [WARN] Servers are still warming up. Opening http://localhost:3000 ...
 )
 
-start "" "http://localhost:3000"
+start "" chrome "http://localhost:3000" 2>nul
+if errorlevel 1 start "" "http://localhost:3000"
 echo.
 echo Both servers are running in separate windows. Close those windows to stop them.
 timeout /t 4 >nul

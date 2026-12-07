@@ -881,7 +881,7 @@ export default function DashboardPage() {
                     <span className="text-base font-bold text-[#4d7c0f]">↑</span>
                   </div>
                   <p className="text-xs text-[#6d6f63] mt-0.5">
-                    {avgScore > 0 ? 'Avg clip viral readiness' : 'Clips generated total'}
+                    {avgScore > 0 ? 'Avg editorial score' : 'Clips generated total'}
                   </p>
                 </div>
 

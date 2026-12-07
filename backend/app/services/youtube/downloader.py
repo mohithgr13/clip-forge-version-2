@@ -1,5 +1,6 @@
 """ClipForge AI - YouTube Video Downloader Service (yt-dlp)."""
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -11,6 +12,14 @@ from app.core.config import settings, ensure_system_tools_in_path
 
 
 _PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+
+def _yt_dlp_command() -> list[str]:
+    if path := shutil.which("yt-dlp"):
+        return [path]
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    raise FileNotFoundError("yt-dlp is not installed")
 
 
 def _parse_last_json(stdout_text: str) -> dict:
@@ -68,6 +77,18 @@ def _apply_ytdlp_runtime_flags(cmd: list[str], use_node: bool, use_system_certs:
     return cmd
 
 
+async def _stop_download_process(process):
+    if process is None or process.returncode is not None:
+        return
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    # Drain the pipes. On Windows a killed yt-dlp subprocess can still have
+    # queued output, and waiting alone can leave its pipe transports open.
+    await process.communicate()
+
+
 async def _try_fetch_subtitles(
     url: str,
     output_dir: Path,
@@ -82,7 +103,7 @@ async def _try_fetch_subtitles(
     sub_langs = "en,en-US,en-GB" if pref == "en" else f"{pref}"
     output_template = str(output_dir / "source.%(ext)s")
     cmd = [
-        "yt-dlp",
+        *_yt_dlp_command(),
         "--no-playlist",
         "--skip-download",
         "--write-subs",
@@ -94,6 +115,7 @@ async def _try_fetch_subtitles(
     ]
     _apply_ytdlp_runtime_flags(cmd, use_node=use_node, use_system_certs=use_system_certs)
 
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -104,6 +126,8 @@ async def _try_fetch_subtitles(
         return _find_best_subtitle(output_dir, preferred_lang=pref)
     except Exception:
         return _find_best_subtitle(output_dir, preferred_lang=pref)
+    finally:
+        await _stop_download_process(proc)
 
 
 async def download_youtube_video(
@@ -112,6 +136,7 @@ async def download_youtube_video(
     max_duration_minutes: int = 300,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     subtitle_language: str = "en",
+    source_height: int = 720,
 ) -> dict:
     """
     Download a public YouTube video using yt-dlp (720p H.264 MP4 preferred)
@@ -122,19 +147,19 @@ async def download_youtube_video(
     output_dir.mkdir(parents=True, exist_ok=True)
     output_template = str(output_dir / "source.%(ext)s")
 
-    # Prefer fast H.264 720p MP4 (hardware-friendly & small), fallback up to 1080p
+    # Prefer H.264 at the requested export tier to avoid downloading unused pixels.
     fmt = (
-        "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-        "best[height<=720][ext=mp4]/"
-        "bestvideo[height<=720]+bestaudio/"
-        "best[height<=720]/"
+        f"bestvideo[height<={source_height}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+        f"best[height<={source_height}][ext=mp4]/"
+        f"bestvideo[height<={source_height}]+bestaudio/"
+        f"best[height<={source_height}]/"
         "bestvideo[height<=1080][vcodec^=avc1]+bestaudio/"
         "bestvideo[height<=1080]+bestaudio/"
         "best[height<=1080]/best"
     )
 
     cmd = [
-        "yt-dlp",
+        *_yt_dlp_command(),
         "--no-playlist",
         "--concurrent-fragments", "4",
         "--merge-output-format", "mp4",
@@ -153,8 +178,8 @@ async def download_youtube_video(
     _apply_ytdlp_runtime_flags(cmd, use_node=use_node, use_system_certs=use_system_certs)
 
     if max_duration_minutes:
-        cmd.insert(1, "--match-filter")
-        cmd.insert(2, f"duration<={max_duration_minutes * 60}")
+        url_index = cmd.index(url)
+        cmd[url_index:url_index] = ["--match-filter", f"duration<={max_duration_minutes * 60}"]
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -172,6 +197,8 @@ async def download_youtube_video(
                     pct = float(m.group(1))
                     progress_callback(round(2.0 + (pct * 0.07), 1), f"Downloading YouTube video ({pct:.0f}%)...")
 
+    sub_task = None
+    proc = None
     try:
         sub_task = asyncio.create_task(
             _try_fetch_subtitles(
@@ -195,7 +222,7 @@ async def download_youtube_video(
                 _read_stream(proc.stderr, stderr_lines, True),
                 proc.wait(),
             ),
-            timeout=3600,
+            timeout=settings.YOUTUBE_SOURCE_DOWNLOAD_TIMEOUT_SECONDS,
         )
 
         stdout_text = "\n".join(stdout_lines).strip()
@@ -253,14 +280,20 @@ async def download_youtube_video(
         }
 
     except asyncio.TimeoutError:
-        raise RuntimeError("YouTube download timed out (60 min limit).")
+        raise RuntimeError("YouTube did not finish downloading within the configured source timeout.")
     except (ValueError, RuntimeError):
         raise
     except Exception as e:
         raise RuntimeError(f"YouTube download error: {str(e)}")
 
+    finally:
+        if sub_task is not None and not sub_task.done():
+            sub_task.cancel()
+            await asyncio.gather(sub_task, return_exceptions=True)
+        await _stop_download_process(proc)
+
 
 def check_ytdlp_installed() -> bool:
     """Check if yt-dlp is available."""
     ensure_system_tools_in_path()
-    return shutil.which("yt-dlp") is not None
+    return shutil.which("yt-dlp") is not None or importlib.util.find_spec("yt_dlp") is not None

@@ -1,8 +1,10 @@
 """ClipForge AI - Clips API Routes with Priority Queue, Progressive Delivery & Telemetry"""
 import asyncio
+import logging
 import shutil
 import time
 import uuid
+from weakref import WeakValueDictionary
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,6 +26,8 @@ from app.api.videos import get_videos_db
 from app.tasks.queue_manager import PRIORITY_LIVE, PRIORITY_VOD, job_queue
 
 router = APIRouter()
+DELIVERY_TARGET_MS = 600_000
+logger = logging.getLogger(__name__)
 
 # Hybrid persistent clips store
 _, _clips_db = get_initial_stores()
@@ -62,6 +66,13 @@ def _verify_clip_access(clip_id: str, user: dict) -> tuple[dict, Optional[dict]]
     return clip, video
 
 
+def _check_export_settings(preset: str, use_music: bool, limits: dict) -> None:
+    if preset != "custom" and limits.get("max_resolution") not in {"1080p", "4k"}:
+        raise HTTPException(status_code=403, detail="This 1080p platform preset requires a plan with HD export.")
+    if use_music and not (settings.BACKGROUND_MUSIC_PATH and Path(settings.BACKGROUND_MUSIC_PATH).is_file()):
+        raise HTTPException(status_code=400, detail="Set BACKGROUND_MUSIC_PATH to a local audio file before enabling music.")
+
+
 async def queue_clip_generation(
     project_id: str,
     req: ClipGenerateRequest,
@@ -90,9 +101,19 @@ async def queue_clip_generation(
     max_allowed_clips = int(limits.get("clips_per_video", 5))
     config = req.model_dump()
     config["project_id"] = project_id
-    config["max_clips"] = min(max(1, int(config.get("max_clips", 5))), max_allowed_clips)
+    if not 1 <= config["max_clips"] <= max_allowed_clips:
+        raise HTTPException(status_code=403, detail=f"Your plan supports 1 to {max_allowed_clips} clips per job.")
+    submitted_at = time.time() if force or status_val == ProcessingStatus.FAILED.value else video.get("submitted_at")
+    video["submitted_at"] = submitted_at or time.time()
+    if force or status_val == ProcessingStatus.FAILED.value:
+        video["ingestion_ms"] = 0.0
     config["max_resolution"] = limits.get("max_resolution", "720p")
     config["watermark"] = bool(limits.get("watermark", True))
+    if not 1 <= config["min_duration"] <= config["max_duration"]:
+        raise HTTPException(status_code=400, detail="Clip lengths must be positive and the maximum must cover the minimum.")
+    _check_export_settings(config["export_preset"], config["background_music"], limits)
+    if config["export_preset"] != "custom":
+        config.update(aspect_ratio=AspectRatio.VERTICAL, add_captions=True, normalize_audio=True, max_resolution="1080p")
 
     if int(video.get("credit_charged", 0)) == 0:
         if int(user.get("credits", 0)) < 1:
@@ -115,6 +136,7 @@ async def queue_clip_generation(
     video["clips_ready"] = 0
     video["first_clip_ready_ms"] = None
     video["message"] = ""
+    video["perf_summary"] = {}
     upsert_video(video)
 
     is_live = bool(video.get("is_live") or video.get("source_type") == "live")
@@ -124,7 +146,7 @@ async def queue_clip_generation(
     await job_queue.enqueue(
         project_id=project_id,
         job_type=job_type,
-        handler_or_payload={"config": config, "user_id": user["id"]},
+        handler_or_payload={"config": config, "user_id": user["id"], "submitted_at": video["submitted_at"]},
         priority=priority,
         max_retries=1 if is_live else 2,
     )
@@ -156,7 +178,12 @@ async def _run_queued_pipeline(run_ctx: Dict[str, Any]) -> None:
         config=config,
         user=user,
         queue_wait_ms=float(run_ctx.get("queue_wait_ms") or 0.0),
+        submitted_at=payload.get("submitted_at"),
     )
+    video = get_videos_db().get(project_id)
+    if video and video.get("status") == ProcessingStatus.FAILED:
+        # The pipeline already recorded the failure and refunded it.
+        raise ValueError(video.get("message") or "Clip generation failed.")
 
 
 job_queue.register_handler("vod", _run_queued_pipeline)
@@ -187,9 +214,14 @@ def _commit_clip_record(
     config: dict,
     video: dict,
     t_pipeline_start: float,
+    pre_worker_ms: float = 0.0,
 ) -> float:
     """Persist one finished clip immediately (progressive delivery) and return commit duration in ms."""
+    from app.services.analysis.retention import add_measured_media_quality
+
     t_up0 = time.perf_counter()
+    clip_data = dict(clip_data)
+    add_measured_media_quality(clip_data)
     clip_id = str(uuid.uuid4())
     clip_record = {
         "id": clip_id,
@@ -212,6 +244,12 @@ def _commit_clip_record(
         "information_value": clip_data.get("information_value", 0.0),
         "reasoning": clip_data.get("reasoning", ""),
         "quality_report": clip_data.get("quality_report"),
+        "editorial": {
+            **(clip_data.get("editorial") or {}),
+            "export_preset": config.get("export_preset", "custom"),
+            "background_music": config.get("background_music", False),
+            "review_status": "pending",
+        },
         "preset": config.get("preset", EditingPreset.PODCAST),
         "aspect_ratio": config.get("aspect_ratio", AspectRatio.VERTICAL),
         "caption_template": config.get("caption_template", CaptionTemplate.KARAOKE),
@@ -240,14 +278,14 @@ def _commit_clip_record(
         "status": ProcessingStatus.COMPLETED,
         "created_at": datetime.now(),
     }
-    _clips_db[clip_id] = clip_record
     upsert_clip(clip_record)
+    _clips_db[clip_id] = clip_record
 
     ready_cnt = sum(1 for c in _clips_db.values() if c.get("project_id") == project_id)
     video["clips_ready"] = ready_cnt
     video["clips_count"] = ready_cnt
     if not video.get("first_clip_ready_ms"):
-        video["first_clip_ready_ms"] = round((time.perf_counter() - t_pipeline_start) * 1000.0, 1)
+        video["first_clip_ready_ms"] = round(pre_worker_ms + (time.perf_counter() - t_pipeline_start) * 1000.0, 1)
     upsert_video(video)
     return (time.perf_counter() - t_up0) * 1000.0
 
@@ -257,8 +295,9 @@ async def process_video_pipeline(
     config: dict,
     user: dict,
     queue_wait_ms: float = 0.0,
+    submitted_at: Optional[float] = None,
 ):
-    """High-speed progressive video & live-stream processing pipeline with stage telemetry."""
+    """Process complete videos or live-stream windows and record stage telemetry."""
     videos = get_videos_db()
     video = videos.get(project_id)
     if not video:
@@ -267,6 +306,13 @@ async def process_video_pipeline(
     from app.services.rendering import capture_resource_snapshot, detect_hardware_profile
 
     t_pipeline_start = time.perf_counter()
+    pre_worker_ms = (
+        max(queue_wait_ms, (time.time() - submitted_at) * 1000) if submitted_at else queue_wait_ms
+    )
+    requested_clips = int(config.get("max_clips", 5))
+    caption_work_ms = 0.0
+    analysis_details: Dict[str, Any] = {}
+    transcript_source = None
     ingestion_ms = float(video.get("ingestion_ms") or 0.0)
     audio_extract_ms = 0.0
     transcription_ms = 0.0
@@ -279,10 +325,11 @@ async def process_video_pipeline(
     is_live = bool(video.get("is_live") or video.get("source_type") == "live")
 
     try:
-        # Clear any old clips from previous attempts on this project up front
-        for cid in [c_id for c_id, c in _clips_db.items() if c["project_id"] == project_id]:
-            del _clips_db[cid]
-        delete_project_clips(project_id)
+        previous_clips = [clip for clip in _clips_db.values() if clip["project_id"] == project_id]
+        if is_live:
+            for clip in previous_clips:
+                _clips_db.pop(clip["id"], None)
+            delete_project_clips(project_id)
         video["clips_ready"] = 0
         video["clips_count"] = 0
         video["first_clip_ready_ms"] = None
@@ -301,7 +348,7 @@ async def process_video_pipeline(
                 for rc in batch_clips:
                     if rc.get("encoder_used"):
                         encoder_used = rc["encoder_used"]
-                    upload_ms += _commit_clip_record(project_id, user, rc, config, video, t_pipeline_start)
+                    upload_ms += _commit_clip_record(project_id, user, rc, config, video, t_pipeline_start, pre_worker_ms)
                 if meta.get("first_clip_ready_ms") and not video.get("first_clip_ready_ms"):
                     video["first_clip_ready_ms"] = float(meta["first_clip_ready_ms"])
 
@@ -351,16 +398,23 @@ async def process_video_pipeline(
                 from app.services.youtube.downloader import download_youtube_video
                 from app.services.transcription.whisper_service import normalize_subtitle_language
                 req_dl_lang = normalize_subtitle_language(config.get("subtitle_language"))
-                dl = await download_youtube_video(
-                    url=video["youtube_url"],
-                    project_id=project_id,
-                    progress_callback=_on_dl_progress,
-                    subtitle_language=req_dl_lang,
-                )
-                ingestion_ms += (time.perf_counter() - t_dl0) * 1000.0
+                try:
+                    dl = await download_youtube_video(
+                        url=video["youtube_url"],
+                        project_id=project_id,
+                        max_duration_minutes=video.get("max_duration_minutes", settings.YOUTUBE_VOD_MAX_MINUTES),
+                        progress_callback=_on_dl_progress,
+                        subtitle_language=req_dl_lang,
+                        source_height=1080 if config.get("max_resolution") in {"1080p", "4k"} else 720,
+                    )
+                finally:
+                    ingestion_ms += (time.perf_counter() - t_dl0) * 1000.0
                 filepath = dl["filepath"]
                 video["filepath"] = filepath
                 video["filename"] = Path(filepath).name if filepath else "source.mp4"
+                video["file_size"] = Path(filepath).stat().st_size
+                if video.get("title") == f"YouTube Video ({video.get('youtube_id', '')})":
+                    video["title"] = dl["title"]
                 video["subtitle_file"] = dl.get("subtitle_file")
                 video["duration"] = dl["duration"]
                 video["resolution"] = dl["resolution"]
@@ -377,6 +431,7 @@ async def process_video_pipeline(
                 transcribe_audio_progressive,
             )
             from app.services.analysis.interest_detector import analyze_transcript
+            from app.services.transcription.transcript_reuse import audio_fingerprint, find_complete_transcript
             from app.services.clipping.clip_generator import generate_clip_files
 
             req_sub_lang = normalize_subtitle_language(config.get("subtitle_language"))
@@ -397,8 +452,12 @@ async def process_video_pipeline(
             transcript = None
             by_lang_cache = video.setdefault("transcripts_by_lang", {})
             existing_transcript = by_lang_cache.get(req_sub_lang) or video.get("transcript")
-            if _is_valid_for_lang(existing_transcript, req_sub_lang, require_audio_meta=True):
+            if (
+                _is_valid_for_lang(existing_transcript, req_sub_lang, require_audio_meta=True)
+                and existing_transcript.get("complete_for_analysis")
+            ):
                 transcript = existing_transcript
+                transcript_source = "project_cache"
                 video["transcript"] = transcript
                 video["detected_language"] = transcript.get("detected_language") or video.get("detected_language")
                 video["status"] = ProcessingStatus.TRANSCRIBING
@@ -417,9 +476,26 @@ async def process_video_pipeline(
                 audio_path = await extract_audio(filepath, project_id)
                 audio_extract_ms += (time.perf_counter() - t_ex0) * 1000.0
 
-            # Always analyze actual audio track for spoken language instead of trusting title/YouTube auto-tags
+            fingerprint = None
+            if transcript is None and audio_path:
+                fingerprint = await asyncio.to_thread(audio_fingerprint, audio_path)
+                transcript = await asyncio.to_thread(
+                    find_complete_transcript, video, list(videos.values()), audio_path, fingerprint,
+                    req_sub_lang, settings.upload_path, _is_valid_for_lang,
+                )
+                if transcript is not None:
+                    transcript_source = "exact_audio_cache"
+                    video["status"] = ProcessingStatus.TRANSCRIBING
+                    video["progress"] = 52
+                    video["current_step"] = "Reusing the full transcript from an exact audio match..."
+                    upsert_video(video)
+
+            # A separate language scan is only needed to validate downloaded captions.
             detected_audio_lang = video.get("detected_language")
-            if audio_path and not detected_audio_lang:
+            if (
+                transcript is None and audio_path and not detected_audio_lang
+                and video.get("subtitle_file") and req_sub_lang == "en"
+            ):
                 detected_audio_lang, _ = await asyncio.to_thread(detect_audio_language_from_file, audio_path)
                 video["detected_language"] = detected_audio_lang
 
@@ -435,7 +511,9 @@ async def process_video_pipeline(
                 if _is_valid_for_lang(parsed_subs, "en", require_audio_meta=False):
                     parsed_subs["detected_language"] = "en"
                     parsed_subs["detected_languages"] = ["en"]
+                    parsed_subs["complete_for_analysis"] = True
                     transcript = parsed_subs
+                    transcript_source = "source_captions"
                     by_lang_cache[req_sub_lang] = transcript
                     video["transcript"] = transcript
                     transcription_ms += (time.perf_counter() - t_sub0) * 1000.0
@@ -443,10 +521,10 @@ async def process_video_pipeline(
                     video["progress"] = 52
                     video["current_step"] = f"Loaded verified English captions ({len(parsed_subs['segments'])} segments)!"
 
-            delivered_ranges: List[Tuple[float, float]] = []
             delivered_clips: List[Dict[str, Any]] = []
             max_clips = int(config.get("max_clips", 5) or 5)
             video_dur_sec = float(video.get("duration") or 0.0)
+            max_clip_duration = config.get("max_duration", 60)
 
             common_render_cfg = dict(
                 preset=config.get("preset", "podcast"),
@@ -467,189 +545,158 @@ async def process_video_pipeline(
                 normalize_audio=config.get("normalize_audio", True),
                 max_resolution=config.get("max_resolution", "720p"),
                 watermark=bool(config.get("watermark", False)),
+                export_preset=config.get("export_preset", "custom"),
+                background_music=config.get("background_music", False),
             )
 
-            def _overlaps_existing(c: dict) -> bool:
-                cs, ce = float(c["start_time"]), float(c["end_time"])
-                return any(min(ce, de) - max(cs, ds) > 3.0 for ds, de in delivered_ranges)
-
             async def _on_clip_delivered(clip_item: Dict[str, Any]) -> None:
-                nonlocal upload_ms, encoder_used
+                nonlocal upload_ms, encoder_used, caption_work_ms
+                caption_work_ms += float(clip_item.get("caption_work_ms") or 0)
                 if clip_item.get("encoder_used"):
                     encoder_used = clip_item["encoder_used"]
-                upload_ms += _commit_clip_record(project_id, user, clip_item, config, video, t_pipeline_start)
+                upload_ms += _commit_clip_record(project_id, user, clip_item, config, video, t_pipeline_start, pre_worker_ms)
                 delivered_clips.append(clip_item)
-
-            if transcript is None:
-                if not audio_path:
-                    video["status"] = ProcessingStatus.EXTRACTING_AUDIO
-                    video["progress"] = 16
-                    video["current_step"] = "Extracting audio with FFmpeg..."
+                if previous_clips:
+                    for prior in previous_clips:
+                        delete_clip_record(prior["id"])
+                        _clips_db.pop(prior["id"], None)
+                    previous_clips.clear()
+                    video["clips_ready"] = len(delivered_clips)
+                    video["clips_count"] = len(delivered_clips)
                     upsert_video(video)
 
-                    t_ex0 = time.perf_counter()
-                    audio_path = await extract_audio(filepath, project_id)
-                    audio_extract_ms += (time.perf_counter() - t_ex0) * 1000.0
-
+            if transcript is None:
+                use_cloud = (
+                    settings.TRANSCRIPTION_PROVIDER.strip().lower() in {"auto", "groq"}
+                    and bool(settings.GROQ_API_KEY.strip())
+                )
+                transcription_method = "Groq" if use_cloud else "local Whisper"
                 video["status"] = ProcessingStatus.TRANSCRIBING
                 video["progress"] = 22
-                video["current_step"] = "Scanning audio peaks & starting wave transcription..."
+                video["current_step"] = f"Transcribing the full video with {transcription_method}..."
                 upsert_video(video)
 
                 last_progress_persist = time.monotonic()
-                wave_cb_elapsed_ms = 0.0
 
                 def _on_whisper_progress(frac: float, cur_sec: float, tot_sec: float, seg_count: int):
                     nonlocal last_progress_persist
-                    clip_frac = len(delivered_clips) / max(1, max_clips)
-                    wave_prog = min(92.0, round(22.0 + clip_frac * 55.0 + frac * 15.0, 1))
-                    video["progress"] = max(float(video.get("progress") or 0.0), wave_prog)
-                    if delivered_clips:
-                        video["current_step"] = (
-                            f"{len(delivered_clips)}/{max_clips} clips ready · scanning audio ({seg_count} segments)..."
-                        )
-                    else:
-                        video["current_step"] = (
-                            f"Transcribing wave chunks ({int(cur_sec)}s / {int(tot_sec)}s • {seg_count} segments)..."
-                        )
+                    video["progress"] = round(22.0 + frac * 40.0, 1)
+                    video["current_step"] = (
+                        f"Transcribing with {transcription_method} ({int(cur_sec)}s / {int(tot_sec)}s · {seg_count} segments)..."
+                    )
                     now_m = time.monotonic()
                     if now_m - last_progress_persist >= 3.0:
                         last_progress_persist = now_m
                         upsert_video(video)
 
-                async def _on_wave_ready(partial_tr: Dict[str, Any], wave_idx: int, total_waves: int) -> bool:
-                    nonlocal analysis_ms, render_ms, wave_cb_elapsed_ms
-                    t_w0 = time.perf_counter()
-                    remaining = max(0, max_clips - len(delivered_clips))
-                    if remaining <= 0:
-                        wave_cb_elapsed_ms += (time.perf_counter() - t_w0) * 1000.0
-                        return True
-
-                    t_a0 = time.perf_counter()
-                    pool_n = max_clips + len(delivered_ranges) + 2
-                    wave_cands = await analyze_transcript(
-                        transcript=partial_tr,
-                        duration=video_dur_sec,
-                        min_duration=config.get("min_duration", 15),
-                        max_duration=config.get("max_duration", 60),
-                        max_clips=pool_n,
-                        categories=config.get("categories"),
-                        audio_path=audio_path,
-                        video_path=filepath,
-                    )
-                    analysis_ms += (time.perf_counter() - t_a0) * 1000.0
-
-                    fresh = [c for c in wave_cands if not _overlaps_existing(c)]
-                    # On Wave 1-2 keep slot headroom for later timeline strata; by Wave 3+ fill remaining slots!
-                    target_strata_waves = min(total_waves, 3) if video_dur_sec > 300.0 else total_waves
-                    if wave_idx >= target_strata_waves:
-                        batch_cands = fresh[:remaining]
-                    else:
-                        per_wave_cap = max(1, min(remaining, 2))
-                        batch_cands = fresh[:per_wave_cap]
-
-                    if batch_cands:
-                        video["status"] = ProcessingStatus.GENERATING_CLIPS
-                        video["current_step"] = (
-                            f"Wave {wave_idx}: rendering {len(batch_cands)} clip(s) on {hw_prof.get('selected_encoder', 'cpu')}..."
-                        )
-                        upsert_video(video)
-
-                        t_r0 = time.perf_counter()
-                        await generate_clip_files(
-                            source_path=filepath,
-                            candidates=batch_cands,
-                            project_id=project_id,
-                            transcript=partial_tr,
-                            on_clip_ready=_on_clip_delivered,
-                            start_index=len(delivered_clips),
-                            **common_render_cfg,
-                        )
-                        render_ms += (time.perf_counter() - t_r0) * 1000.0
-
-                        for sc in delivered_clips:
-                            rng = (float(sc["start_time"]), float(sc["end_time"]))
-                            if rng not in delivered_ranges:
-                                delivered_ranges.append(rng)
-
-                        video["progress"] = min(94.0, round(25.0 + (len(delivered_clips) / max(1, max_clips)) * 68.0, 1))
-                        video["status"] = ProcessingStatus.TRANSCRIBING
-                        video["current_step"] = (
-                            f"{len(delivered_clips)}/{max_clips} clips delivered · continuing wave scan..."
-                        )
-                        upsert_video(video)
-
-                    wave_cb_elapsed_ms += (time.perf_counter() - t_w0) * 1000.0
-                    # For long videos (>5m), once diverse strata waves completed AND all requested clips are ready, finish cleanly!
-                    if video_dur_sec > 300.0 and len(delivered_clips) >= max_clips and wave_idx >= target_strata_waves:
-                        return True
-                    return False
-
                 t_tr0 = time.perf_counter()
-                transcript = await transcribe_audio_progressive(
-                    audio_path,
-                    progress_callback=_on_whisper_progress,
-                    on_wave_ready=_on_wave_ready,
-                    max_clips=max_clips,
-                    target_language=req_sub_lang,
-                )
-                transcription_ms += max(0.0, (time.perf_counter() - t_tr0) * 1000.0 - wave_cb_elapsed_ms)
-                video["transcript"] = transcript
-                video["detected_language"] = transcript.get("detected_language") or transcript.get("language")
-                video.setdefault("transcripts_by_lang", {})[req_sub_lang] = transcript
-                if transcript.get("language"):
-                    video["transcripts_by_lang"][transcript["language"]] = transcript
+                if use_cloud:
+                    from app.services.transcription.groq_service import transcribe_with_groq
 
-            remaining_slots = max(0, max_clips - len(delivered_clips))
-            if remaining_slots > 0:
-                video["status"] = ProcessingStatus.ANALYZING
-                video["progress"] = max(float(video.get("progress") or 0.0), 65.0)
-                video["current_step"] = "AI analyzing context, narrative arcs & engagement..."
-                upsert_video(video)
-
-                t_an0 = time.perf_counter()
-                pool_size = max_clips + len(delivered_ranges) + 2
-                raw_candidates = await analyze_transcript(
-                    transcript=transcript,
-                    duration=video_dur_sec,
-                    min_duration=config.get("min_duration", 15),
-                    max_duration=config.get("max_duration", 60),
-                    max_clips=pool_size,
-                    categories=config.get("categories"),
-                    audio_path=audio_path,
-                    video_path=filepath,
-                )
-                analysis_ms += (time.perf_counter() - t_an0) * 1000.0
-
-                candidates = [c for c in raw_candidates if not _overlaps_existing(c)][:remaining_slots]
-
-                if candidates:
-                    video["status"] = ProcessingStatus.GENERATING_CLIPS
-                    video["progress"] = max(float(video.get("progress") or 0.0), 75.0)
-                    video["current_step"] = f"Rendering remaining {len(candidates)} clip(s) concurrently ({hw_prof.get('selected_encoder', 'cpu')})..."
-                    upsert_video(video)
-
-                    def _on_render_progress(done_idx: int, total_cnt: int, step_text: str):
-                        frac = done_idx / max(1, total_cnt)
-                        video["progress"] = max(float(video.get("progress") or 0.0), round(75.0 + frac * 22.0, 1))
-                        video["current_step"] = step_text
-
-                    t_ren0 = time.perf_counter()
-                    await generate_clip_files(
-                        source_path=filepath,
-                        candidates=candidates,
-                        project_id=project_id,
-                        transcript=transcript,
-                        progress_callback=_on_render_progress,
-                        on_clip_ready=_on_clip_delivered,
-                        start_index=len(delivered_clips),
-                        **common_render_cfg,
+                    try:
+                        transcript = await asyncio.wait_for(
+                            transcribe_with_groq(audio_path, req_sub_lang, _on_whisper_progress),
+                            timeout=settings.GROQ_TRANSCRIPTION_TIMEOUT_SECONDS,
+                        )
+                    except Exception as error:
+                        response = getattr(error, "response", None)
+                        logger.warning(
+                            "Groq transcription fell back to local Whisper: %s (HTTP %s)",
+                            type(error).__name__, response.status_code if response is not None else "n/a",
+                        )
+                        transcription_method = "local Whisper"
+                        video["progress"] = 22
+                        video["current_step"] = "Fast transcription unavailable for this video. Switching to local Whisper..."
+                        upsert_video(video)
+                if transcript is None:
+                    transcript = await transcribe_audio_progressive(
+                        audio_path,
+                        progress_callback=_on_whisper_progress,
+                        max_clips=max_clips,
+                        target_language=req_sub_lang,
                     )
-                    render_ms += (time.perf_counter() - t_ren0) * 1000.0
+                    transcript["transcription_provider"] = "local"
+                transcription_ms += (time.perf_counter() - t_tr0) * 1000.0
+                transcript_source = transcript.get("transcription_provider", "local")
+
+            transcript["complete_for_analysis"] = True
+            if fingerprint:
+                transcript["audio_fingerprint"] = fingerprint
+            video["transcript"] = transcript
+            video["detected_language"] = transcript.get("detected_language") or transcript.get("language")
+            by_lang_cache[req_sub_lang] = transcript
+            if transcript.get("language"):
+                by_lang_cache[transcript["language"]] = transcript
+
+            video["status"] = ProcessingStatus.ANALYZING
+            video["progress"] = max(float(video.get("progress") or 0.0), 65.0)
+            video["current_step"] = "Finding highlights with a complete setup and ending..."
+            upsert_video(video)
+
+            t_an0 = time.perf_counter()
+            candidates = await analyze_transcript(
+                transcript=transcript,
+                duration=video_dur_sec,
+                min_duration=config.get("min_duration", 15),
+                max_duration=max_clip_duration,
+                max_clips=max_clips + 5,
+                categories=config.get("categories"),
+                audio_path=audio_path,
+                video_path=filepath,
+                pre_roll=config.get("pre_roll_seconds", 0.2),
+                post_roll=config.get("post_roll_seconds", 0.35),
+                persist_analysis=True,
+                timing=analysis_details,
+            )
+            transcript["candidate_moments"] = [
+                {key: candidate.get(key) for key in (
+                    "start_time", "end_time", "title", "transcript_excerpt", "editorial", "engagement_score"
+                )}
+                for candidate in candidates
+            ]
+            analysis_ms += (time.perf_counter() - t_an0) * 1000.0
+            if not candidates:
+                raise RuntimeError(
+                    f"No complete highlights fit the {max_clip_duration}-second clip limit."
+                )
+
+            video["status"] = ProcessingStatus.GENERATING_CLIPS
+            video["progress"] = max(float(video.get("progress") or 0.0), 75.0)
+            video["current_step"] = f"Rendering up to {min(len(candidates), max_clips)} clip(s)..."
+            upsert_video(video)
+
+            def _on_render_progress(done_idx: int, total_cnt: int, step_text: str):
+                frac = done_idx / max(1, total_cnt)
+                video["progress"] = max(float(video.get("progress") or 0.0), round(75.0 + frac * 22.0, 1))
+                video["current_step"] = step_text
+
+            t_ren0 = time.perf_counter()
+            next_candidate = 0
+            filename_prefix = f"clip_{uuid.uuid4().hex[:10]}" if previous_clips else "clip"
+            # Fill failed slots from the validated reserve without re-analyzing the video.
+            while len(delivered_clips) < max_clips and next_candidate < len(candidates):
+                remaining = max_clips - len(delivered_clips)
+                batch = candidates[next_candidate : next_candidate + remaining]
+                await generate_clip_files(
+                    source_path=filepath,
+                    candidates=batch,
+                    project_id=project_id,
+                    transcript=transcript,
+                    progress_callback=_on_render_progress,
+                    on_clip_ready=_on_clip_delivered,
+                    filename_prefix=filename_prefix,
+                    start_index=next_candidate,
+                    **common_render_cfg,
+                )
+                next_candidate += len(batch)
+            render_ms += (time.perf_counter() - t_ren0) * 1000.0
 
             clips = delivered_clips
-            if not clips:
-                raise RuntimeError("No clips could be rendered or verified from this video.")
+            if len(clips) != requested_clips:
+                raise RuntimeError(
+                    f"Verified {len(clips)} of {requested_clips} requested clips. "
+                    "The remaining clips did not meet the context or render checks."
+                )
 
         delete_src_cfg = config.get("delete_source_after_clipping")
         delete_source = (
@@ -664,8 +711,17 @@ async def process_video_pipeline(
             video["subtitle_file"] = None
             source_deleted = True
 
-        total_ms = round((time.perf_counter() - t_pipeline_start) * 1000.0, 1)
         res_snap = await asyncio.to_thread(capture_resource_snapshot, True)
+        total_ms = round(pre_worker_ms + (time.perf_counter() - t_pipeline_start) * 1000.0, 1)
+        details = {
+            "clock": "submission" if submitted_at else "worker_and_queue",
+            "target_ms": DELIVERY_TARGET_MS,
+            "deadline_met": bool(submitted_at and len(clips) == requested_clips and total_ms <= DELIVERY_TARGET_MS),
+            "clips_requested": requested_clips,
+            "transcript_source": transcript_source,
+            "caption_work_ms": round(caption_work_ms, 1),
+            **analysis_details,
+        }
         perf_summary = {
             "encoder_used": encoder_used,
             "worker_count": worker_count,
@@ -678,6 +734,7 @@ async def process_video_pipeline(
             "upload_ms": round(upload_ms, 1),
             "first_clip_ready_ms": float(video.get("first_clip_ready_ms") or total_ms),
             "total_ms": total_ms,
+            "details": details,
             **res_snap,
         }
         video["perf_summary"] = perf_summary
@@ -710,9 +767,9 @@ async def process_video_pipeline(
             upsert_user(user)
 
     except Exception as e:
-        total_ms = round((time.perf_counter() - t_pipeline_start) * 1000.0, 1)
-        res_snap = capture_resource_snapshot(include_gpu=False)
-        record_pipeline_metric({
+        res_snap = await asyncio.to_thread(capture_resource_snapshot, False)
+        total_ms = round(pre_worker_ms + (time.perf_counter() - t_pipeline_start) * 1000.0, 1)
+        failed_metrics = {
             "project_id": project_id,
             "user_id": user.get("id", ""),
             "job_type": "live" if is_live else "vod",
@@ -730,8 +787,16 @@ async def process_video_pipeline(
             "first_clip_ready_ms": float(video.get("first_clip_ready_ms") or 0.0),
             "total_ms": total_ms,
             "status": "failed",
+            "details": {
+                "clock": "submission" if submitted_at else "worker_and_queue",
+                "target_ms": DELIVERY_TARGET_MS, "deadline_met": False,
+                "clips_requested": requested_clips, "transcript_source": transcript_source,
+                "caption_work_ms": round(caption_work_ms, 1), **analysis_details,
+            },
             **res_snap,
-        })
+        }
+        record_pipeline_metric(failed_metrics)
+        video["perf_summary"] = failed_metrics
 
         video["status"] = ProcessingStatus.FAILED
         video["progress"] = 0
@@ -842,6 +907,11 @@ def serialize_clip_response(clip: dict, video: Optional[dict] = None) -> ClipRes
     elif video:
         payload["source_resolution"] = video.get("resolution")
 
+    transcript = (video.get("transcript") or {}) if video else {}
+    payload["candidate_moments"] = [
+        {key: candidate.get(key) for key in ("start_time", "end_time", "title", "engagement_score")}
+        for candidate in transcript.get("candidate_moments", [])
+    ]
     clip_lang = normalize_subtitle_language(clip.get("subtitle_language"))
     payload["subtitle_language"] = clip_lang
     det_lang = (video.get("detected_language") or (video.get("transcript") or {}).get("detected_language")) if video else None
@@ -862,6 +932,7 @@ def serialize_clip_response(clip: dict, video: Optional[dict] = None) -> ClipRes
             float(clip.get("end_time", 0.0)),
             aspect_ratio=str(ar_val or "9:16"),
             fallback_text=str(clip.get("transcript_excerpt") or ""),
+            caption_edits=(clip.get("editorial") or {}).get("caption_edits"),
         )
     except Exception:
         payload["subtitle_cues"] = []
@@ -914,6 +985,11 @@ async def get_clip_subtitles(
         et,
         aspect_ratio=str(ar or "9:16"),
         fallback_text=str(clip.get("transcript_excerpt") or ""),
+        caption_edits=(clip.get("editorial") or {}).get("caption_edits")
+        if (st, et, str(ar), actual_lang) == (
+            clip["start_time"], clip["end_time"], str(getattr(clip["aspect_ratio"], "value", clip["aspect_ratio"])),
+            normalize_subtitle_language(clip.get("subtitle_language")),
+        ) else None,
     )
     return {
         "clip_id": clip_id,
@@ -926,6 +1002,9 @@ async def get_clip_subtitles(
     }
 
 
+_clip_edit_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 @router.put("/{clip_id}", response_model=ClipResponse)
 async def update_clip(
     clip_id: str,
@@ -933,9 +1012,63 @@ async def update_clip(
     user: dict = Depends(get_current_user),
 ):
     """Update clip settings and re-render clip video when visual/trim params change."""
-    clip, video = _verify_clip_access(clip_id, user)
+    lock = _clip_edit_locks.setdefault(clip_id, asyncio.Lock())
+    async with lock:
+        return await _apply_clip_update(clip_id, data, user)
 
+
+async def _apply_clip_update(clip_id: str, data: ClipUpdateRequest, user: dict) -> ClipResponse:
+    existing, video = _verify_clip_access(clip_id, user)
+    clip = dict(existing)
+    editorial = dict(clip.get("editorial") or {})
     updates = data.model_dump(exclude_none=True)
+    force_render = updates.pop("force_render", False)
+    limits = get_plan_limits(user.get("plan", "free"))
+    editorial_updates = {
+        field: updates.pop(field) for field in (
+            "review_status", "hook_text", "export_preset", "caption_edits", "background_music"
+        ) if field in updates
+    }
+    caption_edits = editorial_updates.get("caption_edits", {})
+    if len(caption_edits) > 500 or any(len(key) > 35 or len(value) > 180 or not value.strip() for key, value in caption_edits.items()):
+        raise HTTPException(status_code=400, detail="Use up to 500 nonempty caption corrections of at most 180 characters each.")
+    if "caption_edits" in editorial_updates:
+        editorial_updates["caption_edits"] = {key: " ".join(value.split()) for key, value in caption_edits.items()}
+    export_preset = editorial_updates.get("export_preset", editorial.get("export_preset", "custom"))
+    use_music = editorial_updates.get("background_music", editorial.get("background_music", False))
+    if export_preset != "custom":
+        updates["aspect_ratio"] = AspectRatio.VERTICAL
+    trim_changed = any(
+        field in updates and abs(float(updates[field]) - float(clip[field])) > 0.0005
+        for field in ("start_time", "end_time")
+    )
+    if trim_changed or any(field in updates and updates[field] != clip.get(field) for field in (
+        "subtitle_language", "aspect_ratio"
+    )):
+        editorial.pop("caption_edits", None)
+    if trim_changed:
+        draft_start = updates.get("start_time", clip["start_time"])
+        draft_end = updates.get("end_time", clip["end_time"])
+        transcript = (video.get("transcript") or {}) if video else {}
+        alternative = next(
+            (candidate for candidate in transcript.get("candidate_moments", [])
+             if abs(candidate["start_time"] - draft_start) < 0.001
+             and abs(candidate["end_time"] - draft_end) < 0.001),
+            None,
+        )
+        for field in ("score_breakdown", "retention_phases", "hook_quote", "hook_suggestion", "keywords"):
+            editorial.pop(field, None)
+        if alternative:
+            editorial.update(alternative.get("editorial") or {})
+            clip["transcript_excerpt"] = alternative.get("transcript_excerpt") or ""
+            clip["engagement_score"] = alternative.get("engagement_score") or 0
+        else:
+            editorial["score_basis"] = "manual_edit"
+            clip["engagement_score"] = 0
+            clip["transcript_excerpt"] = ""
+        editorial["review_status"] = "pending"
+    editorial.update(editorial_updates)
+    clip["editorial"] = editorial
     for color_key in ("subtitle_text_color", "subtitle_highlight_color", "subtitle_bg_color"):
         if color_key in data.model_fields_set and getattr(data, color_key) is None:
             updates[color_key] = None
@@ -963,14 +1096,23 @@ async def update_clip(
         "subtitle_language", "has_captions", "add_zoom", "remove_silence", "normalize_audio",
         "speaker_x_norm", "crop_y_norm", "crop_zoom", "crop_mode",
     }
-    needs_rerender = bool(render_keys.intersection(updates.keys()))
+    needs_rerender = force_render or any(key in render_keys and existing.get(key) != value for key, value in updates.items())
+    needs_rerender = needs_rerender or any(
+        key in {"export_preset", "caption_edits", "background_music"}
+        and (existing.get("editorial") or {}).get(key) != value
+        for key, value in editorial_updates.items()
+    )
 
     clip.update(updates)
-    if clip["end_time"] <= clip["start_time"]:
-        raise HTTPException(status_code=400, detail="end_time must be greater than start_time")
+    if clip["start_time"] < 0 or clip["end_time"] <= clip["start_time"]:
+        raise HTTPException(status_code=400, detail="Choose a positive clip range within the source.")
+    source_duration = float(video.get("duration") or 0) if video else 0
+    if source_duration and clip["end_time"] > source_duration + 0.05:
+        raise HTTPException(status_code=400, detail="The clip ends after the source video.")
     clip["duration"] = round(float(clip["end_time"]) - float(clip["start_time"]), 2)
 
     if needs_rerender:
+        _check_export_settings(export_preset, use_music, limits)
         if not (video and video.get("filepath") and Path(video["filepath"]).exists()):
             raise HTTPException(
                 status_code=400,
@@ -984,46 +1126,53 @@ async def update_clip(
             tr_for_render, actual_lang = await _get_or_build_transcript_for_lang(video, req_lang)
             clip["subtitle_language"] = actual_lang
 
-        limits = get_plan_limits(user.get("plan", "free"))
-        clip_filename = Path(clip.get("video_url") or f"{clip_id}.mp4").name
-        thumb_filename = Path(clip.get("thumbnail_url") or f"thumb_{clip_id}.jpg").name
+        render_id = f"{clip_id[:8]}_{uuid.uuid4().hex[:10]}"
+        clip_filename = f"clip_{render_id}.mp4"
+        thumb_filename = f"thumb_{render_id}.jpg"
         preset_val = getattr(clip.get("preset"), "value", clip.get("preset", "podcast"))
         ar_val = getattr(clip.get("aspect_ratio"), "value", clip.get("aspect_ratio", "9:16"))
         tmpl_val = getattr(clip.get("caption_template"), "value", clip.get("caption_template", "karaoke"))
         mode_val = "manual" if clip.get("crop_mode") == "manual" else "auto"
 
-        rendered = await render_single_clip(
-            source_path=video["filepath"],
-            project_id=clip["project_id"],
-            clip_filename=clip_filename,
-            thumb_filename=thumb_filename,
-            start_time=clip["start_time"],
-            end_time=clip["end_time"],
-            preset=preset_val,
-            aspect_ratio=ar_val,
-            caption_template=tmpl_val,
-            subtitle_font_size=int(clip.get("subtitle_font_size") or 44),
-            subtitle_font=str(clip.get("subtitle_font") or "auto"),
-            subtitle_text_color=clip.get("subtitle_text_color"),
-            subtitle_highlight_color=clip.get("subtitle_highlight_color"),
-            subtitle_bg_color=clip.get("subtitle_bg_color"),
-            subtitle_outline=str(clip.get("subtitle_outline") or "auto"),
-            subtitle_position=str(clip.get("subtitle_position") or "bottom"),
-            subtitle_animation=str(clip.get("subtitle_animation") or "auto"),
-            subtitle_word_highlight=bool(clip.get("subtitle_word_highlight", True)),
-            add_captions=bool(clip.get("has_captions", True)),
-            add_zoom=bool(clip.get("add_zoom", True)),
-            remove_silence=bool(clip.get("remove_silence", False)),
-            normalize_audio=bool(clip.get("normalize_audio", True)),
-            max_resolution=limits.get("max_resolution", "720p"),
-            watermark=bool(limits.get("watermark", False)),
-            speaker_x_norm=clip.get("speaker_x_norm") if mode_val == "manual" else None,
-            crop_y_norm=clip.get("crop_y_norm") if mode_val == "manual" else None,
-            crop_zoom=float(clip.get("crop_zoom") or 1.0) if mode_val == "manual" else 1.0,
-            crop_mode=mode_val,
-            transcript=tr_for_render,
-            fallback_text=clip.get("transcript_excerpt", ""),
-        )
+        try:
+            rendered = await render_single_clip(
+                source_path=video["filepath"],
+                project_id=clip["project_id"],
+                clip_filename=clip_filename,
+                thumb_filename=thumb_filename,
+                start_time=clip["start_time"],
+                end_time=clip["end_time"],
+                preset=preset_val,
+                aspect_ratio=ar_val,
+                caption_template=tmpl_val,
+                subtitle_font_size=int(clip.get("subtitle_font_size") or 44),
+                subtitle_font=str(clip.get("subtitle_font") or "auto"),
+                subtitle_text_color=clip.get("subtitle_text_color"),
+                subtitle_highlight_color=clip.get("subtitle_highlight_color"),
+                subtitle_bg_color=clip.get("subtitle_bg_color"),
+                subtitle_outline=str(clip.get("subtitle_outline") or "auto"),
+                subtitle_position=str(clip.get("subtitle_position") or "bottom"),
+                subtitle_animation=str(clip.get("subtitle_animation") or "auto"),
+                subtitle_word_highlight=bool(clip.get("subtitle_word_highlight", True)),
+                add_captions=bool(clip.get("has_captions", True)),
+                add_zoom=bool(clip.get("add_zoom", True)),
+                remove_silence=bool(clip.get("remove_silence", False)),
+                normalize_audio=bool(clip.get("normalize_audio", True)),
+                max_resolution="1080p" if export_preset != "custom" else limits.get("max_resolution", "720p"),
+                watermark=bool(limits.get("watermark", False)),
+                speaker_x_norm=clip.get("speaker_x_norm") if mode_val == "manual" else None,
+                crop_y_norm=clip.get("crop_y_norm") if mode_val == "manual" else None,
+                crop_zoom=float(clip.get("crop_zoom") or 1.0) if mode_val == "manual" else 1.0,
+                crop_mode=mode_val,
+                transcript=tr_for_render,
+                fallback_text=clip.get("transcript_excerpt", ""),
+                export_preset=export_preset,
+                caption_edits=editorial.get("caption_edits"),
+                background_music=use_music,
+                keywords=editorial.get("keywords"),
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
         clip["video_url"] = rendered["output_path"]
         clip["thumbnail_url"] = rendered["thumbnail_path"]
         clip["speaker_x_norm"] = rendered["speaker_x_norm"]
@@ -1034,7 +1183,11 @@ async def update_clip(
         if rendered.get("quality_report"):
             clip["quality_report"] = rendered["quality_report"]
 
+    if needs_rerender:
+        from app.services.analysis.retention import add_measured_media_quality
+        add_measured_media_quality(clip)
     upsert_clip(clip)
+    _clips_db[clip_id] = clip
     return serialize_clip_response(clip, video)
 
 

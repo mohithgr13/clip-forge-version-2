@@ -38,7 +38,17 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"status": "healthy", "service": settings.APP_NAME}
+        ai_provider = None
+        if settings.LLM_PROVIDER == "gemini" and settings.GOOGLE_API_KEY:
+            ai_provider = "gemini"
+        elif settings.OPENAI_API_KEY:
+            ai_provider = "openai"
+
+        return {
+            "status": "healthy",
+            "service": settings.APP_NAME,
+            "ai_provider": ai_provider,
+        }
 
     return app
 

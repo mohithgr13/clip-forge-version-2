@@ -22,8 +22,16 @@ import {
   Coins,
   ShieldCheck,
 } from 'lucide-react';
-import { pingActivity } from '@/lib/api';
+import { API_ORIGIN, pingActivity } from '@/lib/api';
 import { useAuthStore } from '@/lib/store';
+
+const aiStatusLabels = {
+  checking: 'Checking AI setup',
+  gemini: 'Gemini configured',
+  openai: 'OpenAI configured',
+  local: 'Local analysis',
+  unavailable: 'AI status unavailable',
+};
 
 const baseNavItems = [
   { label: 'Home', href: '/dashboard', icon: Home },
@@ -40,6 +48,31 @@ export default function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [activePath, setActivePath] = useState('');
+  const [aiStatus, setAiStatus] = useState<keyof typeof aiStatusLabels>('checking');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+
+    async function checkAiStatus() {
+      try {
+        const response = await fetch(`${API_ORIGIN}/health`, { signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('Health check failed');
+
+        const { ai_provider: provider } = await response.json();
+        if (provider === 'gemini' || provider === 'openai') {
+          setAiStatus(provider);
+        } else {
+          setAiStatus(provider === null ? 'local' : 'unavailable');
+        }
+      } catch {
+        if (!controller.signal.aborted) setAiStatus('unavailable');
+      }
+    }
+
+    void checkAiStatus();
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     hydrate();
@@ -93,8 +126,21 @@ export default function Sidebar() {
     return activePath.startsWith(href);
   };
 
+  const aiConfigured = aiStatus === 'gemini' || aiStatus === 'openai';
+  const aiStatusLabel = aiStatusLabels[aiStatus];
+
   const NavContent = ({ isMobile = false }: { isMobile?: boolean }) => (
     <>
+      <div
+        title={aiStatusLabel}
+        className={`mx-3 flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-white/75 ${collapsed && !isMobile ? 'justify-center' : ''}`}
+      >
+        <span
+          aria-hidden="true"
+          className={`h-2 w-2 shrink-0 rounded-full ${aiConfigured ? 'bg-emerald-400' : 'bg-neutral-500'}`}
+        />
+        <span className={collapsed && !isMobile ? 'sr-only' : undefined}>{aiStatusLabel}</span>
+      </div>
       <nav className="flex-1 py-4 px-3 space-y-1.5 overflow-y-auto">
         {navItems.map((item) => {
           const isActive = isNavActive(item.href);

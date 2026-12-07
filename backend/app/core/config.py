@@ -59,12 +59,19 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     LLM_PROVIDER: str = "gemini"  # "openai" or "gemini"
     LLM_MODEL: str = "gemini-2.0-flash"
+    CLIP_AI_REQUEST_TIMEOUT_SECONDS: float = 75.0
 
     # Storage & Database
     UPLOAD_DIR: str = "./uploads"
     OUTPUT_DIR: str = "./outputs"
     SQLITE_DB_PATH: str = "./clipforge.db"
     MAX_UPLOAD_SIZE_MB: int = 4096
+
+    # VOD transcription. Hosted speech recognition sends audio only when enabled.
+    TRANSCRIPTION_PROVIDER: str = "auto"  # auto | local | groq
+    GROQ_API_KEY: str = ""
+    GROQ_TRANSCRIPTION_TIMEOUT_SECONDS: float = 480.0
+    GROQ_TRANSCRIPTION_CONCURRENCY: int = 4
 
     # Whisper & Transcription Parallelism
     WHISPER_MODEL_SIZE: str = "small"
@@ -79,12 +86,18 @@ class Settings(BaseSettings):
     # Hardware Acceleration & Parallel Render Pool
     FFMPEG_HW_ENCODER: str = "auto"    # auto | h264_nvenc | h264_qsv | h264_amf | h264_mf | libx264
     FFMPEG_HW_DECODE: str = "auto"
+    FFMPEG_HARDWARE_ATTEMPT_TIMEOUT_SECONDS: float = 120.0
     RENDER_WORKERS: int = 0            # 0 = auto-tune safely from hardware profile
     QUEUE_MAX_CONCURRENT_JOBS: int = 2
+    YOUTUBE_VOD_MAX_MINUTES: int = 300  # Existing default; 0 allows any finite VOD.
+    YOUTUBE_SOURCE_DOWNLOAD_TIMEOUT_SECONDS: float = 3600.0
 
     # Live Stream Rolling Windows
     LIVE_WINDOW_SECONDS: int = 35
     LIVE_OVERLAP_SECONDS: int = 6
+
+    # Optional local music bed configured by the deployment owner.
+    BACKGROUND_MUSIC_PATH: str = ""
 
     # Processing
     MAX_CLIP_DURATION: int = 60

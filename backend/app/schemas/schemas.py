@@ -1,6 +1,6 @@
 """ClipForge AI - Pydantic Schemas"""
 from pydantic import BaseModel, Field, computed_field
-from typing import Optional, List
+from typing import Literal, Optional, List
 from datetime import datetime
 from enum import Enum
 
@@ -121,7 +121,8 @@ class VideoUploadResponse(BaseModel):
 class YouTubeURLRequest(BaseModel):
     url: str
     title: Optional[str] = None
-    max_duration_minutes: int = Field(default=300, ge=1, le=300)
+    max_duration_minutes: Optional[int] = Field(default=None, ge=1)
+    generation: Optional[dict] = None
     is_live: bool = False
     subtitle_language: str = "en"
 
@@ -196,11 +197,19 @@ class ClipCandidate(BaseModel):
     reasoning: str
 
 
+ExportPreset = Literal["custom", "youtube_shorts", "instagram_reels"]
+ReviewStatus = Literal["pending", "approved", "rejected"]
+
+
 class ClipGenerateRequest(BaseModel):
     project_id: str
     max_clips: int = 5
     min_duration: int = 15
     max_duration: int = 60
+    pre_roll_seconds: float = Field(default=0.2, ge=0, le=3)
+    post_roll_seconds: float = Field(default=0.35, ge=0, le=3)
+    export_preset: ExportPreset = "custom"
+    background_music: bool = False
     categories: Optional[List[ClipCategory]] = None
     preset: EditingPreset = EditingPreset.PODCAST
     aspect_ratio: AspectRatio = AspectRatio.VERTICAL
@@ -243,6 +252,8 @@ class ClipResponse(BaseModel):
     reasoning: str = ""
     transcript_excerpt: str = ""
     quality_report: Optional[dict] = None
+    editorial: Optional[dict] = None
+    candidate_moments: Optional[List[dict]] = None
     preset: EditingPreset
     aspect_ratio: AspectRatio
     caption_template: CaptionTemplate = CaptionTemplate.KARAOKE
@@ -277,6 +288,12 @@ class ClipResponse(BaseModel):
 
 
 class ClipUpdateRequest(BaseModel):
+    force_render: bool = False
+    export_preset: Optional[ExportPreset] = None
+    review_status: Optional[ReviewStatus] = None
+    hook_text: Optional[str] = Field(default=None, max_length=180)
+    caption_edits: Optional[dict[str, str]] = None
+    background_music: Optional[bool] = None
     title: Optional[str] = None
     start_time: Optional[float] = None
     end_time: Optional[float] = None

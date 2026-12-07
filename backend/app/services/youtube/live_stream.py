@@ -158,7 +158,7 @@ async def process_live_stream_rolling(
     win_target_secs = max(20, int(getattr(settings, "LIVE_WINDOW_SECONDS", 35) or 35))
     overlap_secs = max(6, int(getattr(settings, "LIVE_OVERLAP_SECONDS", 6) or 6))
     segs_per_step = max(2, round(win_target_secs / seg_seconds))
-    overlap_segs = max(1, round(overlap_secs / seg_seconds))
+    overlap_segs = max(1, round(max(12, overlap_secs) / seg_seconds))
 
     resolved_input = await _resolve_stream_input_url(stream_url)
     seg_pattern = str(seg_dir / "seg_%05d.ts")
@@ -266,16 +266,24 @@ async def process_live_stream_rolling(
                         duration=win_dur,
                         min_duration=eff_min,
                         max_duration=eff_max,
-                        max_clips=max(1, min(2, max_clips - clip_counter)),
+                        max_clips=max(1, min(2, max_clips - clip_counter)) + 2,
                         categories=config.get("categories"),
                         audio_path=str(win_wav),
                         video_path=str(win_mp4),
+                        pre_roll=config.get("pre_roll_seconds", 0.2),
+                        post_roll=config.get("post_roll_seconds", 0.35),
                     )
                     t_analysis_total += (time.perf_counter() - t_an0) * 1000.0
 
                     # Filter out clips overlapping with already delivered boundary picks
                     fresh_cands = []
                     for c in cands:
+                        # Keep a look-ahead at the live edge. The next overlap can
+                        # then supply the rest of an answer or reaction.
+                        if not proc_done and c["end_time"] > win_dur - 2.5:
+                            continue
+                        if start_seg_idx > 0 and c["start_time"] < 0.35:
+                            continue
                         gs = float(c["start_time"]) + base_offset_sec
                         ge = float(c["end_time"]) + base_offset_sec
                         if not _overlaps_delivered(gs, ge):
@@ -283,6 +291,7 @@ async def process_live_stream_rolling(
                             c["global_end_time"] = round(ge, 2)
                             fresh_cands.append(c)
 
+                    fresh_cands = fresh_cands[:min(2, max_clips - clip_counter)]
                     if fresh_cands:
                         t_ren0 = time.perf_counter()
                         rendered = await generate_clip_files(
@@ -309,6 +318,8 @@ async def process_live_stream_rolling(
                             watermark=bool(config.get("watermark", False)),
                             transcript=tr,
                             start_index=clip_counter,
+                            export_preset=config.get("export_preset", "custom"),
+                            background_music=config.get("background_music", False),
                         )
                         t_render_total += (time.perf_counter() - t_ren0) * 1000.0
 

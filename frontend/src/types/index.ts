@@ -126,6 +126,30 @@ export interface CropKeyframe {
   cut?: boolean;
 }
 
+export type ExportPreset = 'custom' | 'youtube_shorts' | 'instagram_reels';
+export type ClipReviewStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ClipEditorial {
+  score_basis?: 'model_estimate' | 'local_estimate' | 'manual_edit' | 'visual_only';
+  score_breakdown?: Record<string, number | null>;
+  retention_phases?: Record<string, number>;
+  keywords?: string[];
+  hook_quote?: string;
+  hook_suggestion?: string;
+  hook_text?: string;
+  review_status?: ClipReviewStatus;
+  export_preset?: ExportPreset;
+  background_music?: boolean;
+  caption_edits?: Record<string, string>;
+}
+
+export interface ClipMoment {
+  start_time: number;
+  end_time: number;
+  title: string;
+  engagement_score: number;
+}
+
 export interface Clip {
   id: string;
   project_id: string;
@@ -147,6 +171,8 @@ export interface Clip {
   reasoning?: string;
   transcript_excerpt?: string;
   quality_report?: QualityReport | null;
+  editorial?: ClipEditorial | null;
+  candidate_moments?: ClipMoment[];
   preset: EditingPreset;
   aspect_ratio: AspectRatio;
   caption_template?: CaptionTemplate;

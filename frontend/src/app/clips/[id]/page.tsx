@@ -253,11 +253,16 @@ function ClipsContent() {
                         <span
                           title="Estimated Engagement Potential (0-100)"
                           className={`text-xs font-extrabold px-2.5 py-1 rounded-full border backdrop-blur-md ${getScoreBadgeColor(
-                            clip.engagement_score || 60
+                            clip.engagement_score ?? 0
                           )}`}
                         >
-                          Score {clip.engagement_score || 60}/100
+                          {clip.editorial?.score_basis === 'manual_edit' ? 'Manual trim' : clip.editorial?.score_basis === 'visual_only' ? 'Visual candidate' : `Estimate ${clip.engagement_score ?? 0}/100`}
                         </span>
+                        {clip.editorial?.review_status && clip.editorial.review_status !== 'pending' && (
+                          <span className="rounded-full bg-[#141611]/85 px-2 py-1 text-[11px] font-semibold capitalize text-white">
+                            {clip.editorial.review_status}
+                          </span>
+                        )}
                       </div>
 
                       <div className="absolute top-3 right-3">

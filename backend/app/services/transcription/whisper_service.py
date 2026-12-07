@@ -21,6 +21,8 @@ import urllib.request
 import wave
 from math import gcd
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from weakref import WeakKeyDictionary
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from app.core.config import settings
@@ -33,6 +35,17 @@ logger = logging.getLogger("clipforge.whisper")
 
 _model_pool: Dict[Tuple[str, int], List[Any]] = {}
 _pool_lock = threading.Lock()
+_decoder_slots = WeakKeyDictionary()
+
+
+def _decode_slots_for_loop(workers: int) -> asyncio.Queue:
+    loop = asyncio.get_running_loop()
+    if loop not in _decoder_slots:
+        slots = asyncio.Queue()
+        for slot in range(workers):
+            slots.put_nowait(slot)
+        _decoder_slots[loop] = slots
+    return _decoder_slots[loop]
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 
 
@@ -121,23 +134,27 @@ def _get_whisper_model(model_size: Optional[str] = None):
 
 
 def _load_wav_float32(wav_path: str) -> np.ndarray:
-    """Load 16kHz mono 16-bit PCM WAV file into float32 numpy array."""
-    with wave.open(wav_path, "rb") as wf:
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-        frames = wf.readframes(wf.getnframes())
-
-    if sampwidth != 2:
-        raise RuntimeError(f"Unsupported WAV sample width: {sampwidth * 8}-bit")
-
-    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
-    if framerate != 16000 and len(audio) > 0:
+    """Read PCM in blocks so long inputs do not allocate a second full WAVE buffer."""
+    with wave.open(wav_path, "rb") as reader:
+        rate = reader.getframerate()
+        channels = reader.getnchannels()
+        if reader.getsampwidth() != 2:
+            raise RuntimeError(f"Unsupported WAV sample width: {reader.getsampwidth() * 8}-bit")
+        audio = np.empty(reader.getnframes(), dtype=np.float32)
+        offset = 0
+        while block := reader.readframes(16000 * 20):
+            pcm = np.frombuffer(block, dtype="<i2")
+            count = len(pcm) // channels
+            if not count:
+                break
+            normalized = pcm[:count * channels].astype(np.float32) / 32768.0
+            audio[offset : offset + count] = normalized.reshape(count, channels).mean(axis=1) if channels > 1 else normalized
+            offset += count
+    audio = audio[:offset]
+    if rate != 16000 and len(audio) > 0:
         from scipy.signal import resample_poly
-        g = gcd(16000, framerate)
-        audio = resample_poly(audio, 16000 // g, framerate // g).astype(np.float32)
+        divisor = gcd(16000, rate)
+        audio = resample_poly(audio, 16000 // divisor, rate // divisor).astype(np.float32)
     return audio
 
 
@@ -762,13 +779,13 @@ def build_priority_chunks(
     hop = sr // 2
     n_bins = max(1, len(audio_data) // hop)
     trimmed = audio_data[: n_bins * hop].reshape(n_bins, hop)
-    rms = np.sqrt(np.mean(trimmed ** 2, axis=1))
+    rms = np.sqrt(np.einsum("ij,ij->i", trimmed, trimmed) / hop)
     med_rms = float(np.median(rms)) + 1e-5
 
     chunks: List[Dict[str, Any]] = []
     t = 0.0
     idx = 0
-    while t < total_sec - 2.0:
+    while t < total_sec:
         end_t = min(total_sec, t + chunk_len)
         b0 = max(0, int(t * 2))
         b1 = min(len(rms), max(b0 + 1, int(end_t * 2)))
@@ -837,6 +854,8 @@ def merge_chunk_transcripts(
     chunk_results: Dict[int, List[Dict[str, Any]]],
     language: str = "en",
     detected_language: Optional[str] = None,
+    *,
+    preserve_text: bool = False,
 ) -> Dict[str, Any]:
     """Merge and deduplicate overlapping chunk transcripts chronologically with monotonic timing."""
     all_raw: List[Dict[str, Any]] = []
@@ -883,7 +902,7 @@ def merge_chunk_transcripts(
                 })
                 cursor = we
 
-        if words:
+        if words and (not preserve_text or s_t > float(seg["start"]) + 0.015):
             txt = " ".join(w["word"] for w in words).strip() or txt
 
         merged_item = {
@@ -953,9 +972,19 @@ def _save_chunk_cache(
             "detected_language": plan.get("detected_language"),
             "chunks": {str(k): v for k, v in chunks_map.items()},
         }
-        cache_path.write_text(json.dumps(payload), encoding="utf-8")
-    except Exception:
-        pass
+        temp_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=cache_path.parent, suffix=".partial", delete=False
+            ) as cache:
+                temp_path = Path(cache.name)
+                json.dump(payload, cache, ensure_ascii=False)
+            temp_path.replace(cache_path)
+        finally:
+            if temp_path:
+                temp_path.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Could not checkpoint transcription", exc_info=True)
 
 
 def _resolve_eff_chunk_size(total_duration: float) -> int:
@@ -1117,56 +1146,78 @@ async def transcribe_audio_progressive(
         pending = [c for c in batch if c["idx"] not in chunk_results]
         if not pending:
             return
-        w_cnt = min(workers, len(pending))
-        slot_lock = threading.Lock()
-        slots = list(range(w_cnt))
+        work = iter(pending)
+        remaining = min(workers, len(pending))
+        completed = 0
+        failed = False
 
-        def _exec_chunk(c_info: Dict[str, Any]) -> Tuple[int, List[Dict[str, Any]], List[str]]:
-            with slot_lock:
-                slot = slots.pop(0) if slots else 0
-            try:
-                model = _acquire_whisper_model(model_size=model_size, threads_per_worker=tpw, slot=slot)
-                w_scout = _acquire_scout_model(threads_per_worker=tpw, slot=slot)
-                s_idx = max(0, int(c_info["start_sec"] * 16000))
-                e_idx = min(len(audio_data), int(c_info["end_sec"] * 16000))
-                segs, langs = _transcribe_chunk_adaptive(
-                    model,
-                    w_scout,
-                    audio_data[s_idx:e_idx],
-                    offset_sec=c_info["start_sec"],
-                    plan=plan,
-                )
-                return c_info["idx"], segs, langs
-            finally:
-                with slot_lock:
-                    slots.append(slot)
+        def _exec_chunk(c_info: Dict[str, Any], slot: int):
+            model = _acquire_whisper_model(model_size=model_size, threads_per_worker=tpw, slot=slot)
+            scout = _acquire_scout_model(threads_per_worker=tpw, slot=slot)
+            s_idx = max(0, int(c_info["start_sec"] * 16000))
+            e_idx = min(len(audio_data), int(c_info["end_sec"] * 16000))
+            segs, _ = _transcribe_chunk_adaptive(
+                model, scout, audio_data[s_idx:e_idx], offset_sec=c_info["start_sec"], plan=plan
+            )
+            return segs
 
         loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as ex:
-            futs = [loop.run_in_executor(ex, _exec_chunk, ch) for ch in pending]
-            for fut in asyncio.as_completed(futs):
-                c_idx, segs, _langs = await fut
-                chunk_results[c_idx] = segs
-                c_meta = next((c for c in chunks if c["idx"] == c_idx), None)
-                if c_meta:
-                    done_sec += (c_meta["end_sec"] - c_meta["start_sec"])
-                _save_chunk_cache(cache_path, model_size, eff_chunk, chunk_results, plan)
-                if progress_callback and total_duration > 0:
-                    frac = min(1.0, done_sec / total_duration)
-                    total_segs = sum(len(v) for v in chunk_results.values())
-                    progress_callback(frac, min(total_duration, done_sec), total_duration, total_segs)
+        slots = _decode_slots_for_loop(workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=remaining) as executor:
+            async def consume():
+                nonlocal done_sec, completed, failed
+                while not failed:
+                    chunk = next(work, None)
+                    if chunk is None:
+                        return None
+                    slot = await slots.get()
+                    try:
+                        segments = await loop.run_in_executor(executor, _exec_chunk, chunk, slot)
+                    except Exception as error:
+                        failed = True
+                        return error
+                    finally:
+                        slots.put_nowait(slot)
+                    chunk_results[chunk["idx"]] = segments
+                    done_sec += chunk["end_sec"] - chunk["start_sec"]
+                    completed += 1
+                    if progress_callback and total_duration > 0:
+                        progress_callback(
+                            min(1.0, done_sec / total_duration), min(total_duration, done_sec),
+                            total_duration, sum(len(items) for items in chunk_results.values()),
+                        )
+                    if completed % 8 == 0:
+                        await asyncio.to_thread(_save_chunk_cache, cache_path, model_size, eff_chunk, dict(chunk_results), plan)
+
+            errors = await asyncio.gather(*(consume() for _ in range(remaining)))
+        await asyncio.to_thread(_save_chunk_cache, cache_path, model_size, eff_chunk, chunk_results, plan)
+        for error in errors:
+            if error is not None:
+                raise error
+
+    if on_wave_ready is None and on_priority_transcript is None:
+        # VOD must finish the complete transcript. Avoid barriers between decode waves.
+        await _run_batch(ordered_chunks)
+        waves = []
+        total_waves = 0
 
     priority_fired = False
     for w_idx, batch in enumerate(waves):
         await _run_batch(batch)
-        if chunk_results:
+        report_priority = (
+            on_priority_transcript is not None
+            and not priority_fired
+            and w_idx + 1 < total_waves
+            and total_duration > 180.0
+        )
+        if chunk_results and (on_wave_ready is not None or report_priority):
             partial = await asyncio.to_thread(_finalize_merged_transcript, chunk_results, plan)
             if partial.get("segments"):
                 if on_wave_ready is not None:
                     should_stop = await on_wave_ready(partial, w_idx + 1, total_waves)
                     if should_stop:
                         break
-                elif on_priority_transcript is not None and not priority_fired and w_idx + 1 < total_waves and total_duration > 180.0:
+                elif on_priority_transcript is not None and report_priority:
                     priority_fired = True
                     await on_priority_transcript(partial, done_sec)
 

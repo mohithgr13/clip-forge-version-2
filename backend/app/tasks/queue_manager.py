@@ -60,6 +60,8 @@ class SmartJobQueue:
         self._redis_enabled = False
         self._lock: Optional[asyncio.Lock] = None
         self._loop_id: Optional[int] = None
+        self._startup_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._startup_lock: Optional[asyncio.Lock] = None
 
     def register_handler(self, job_type: str, handler: JobHandler) -> None:
         self._handlers[job_type] = handler
@@ -69,21 +71,28 @@ class SmartJobQueue:
         cur_loop_id = id(loop)
         if self._started and self._loop_id == cur_loop_id:
             return
-        self._loop_id = cur_loop_id
-        self._queue = asyncio.PriorityQueue()
-        self._lock = asyncio.Lock()
-        self._workers = []
-        self._active_keys.clear()
-        self._running_jobs.clear()
-        self._queued_jobs.clear()
-        self._redis_enabled = _is_redis_reachable(getattr(settings, "REDIS_URL", ""))
-        await asyncio.to_thread(mark_stale_queue_jobs_interrupted)
+        if self._startup_loop is not loop:
+            self._startup_loop = loop
+            self._startup_lock = asyncio.Lock()
+        assert self._startup_lock is not None
+        async with self._startup_lock:
+            if self._started and self._loop_id == cur_loop_id:
+                return
+            self._loop_id = cur_loop_id
+            self._queue = asyncio.PriorityQueue()
+            self._lock = asyncio.Lock()
+            self._workers = []
+            self._active_keys.clear()
+            self._running_jobs.clear()
+            self._queued_jobs.clear()
+            self._redis_enabled = await asyncio.to_thread(_is_redis_reachable, getattr(settings, "REDIS_URL", ""))
+            await asyncio.to_thread(mark_stale_queue_jobs_interrupted)
 
-        max_workers = max(1, int(getattr(settings, "QUEUE_MAX_CONCURRENT_JOBS", 2) or 2))
-        for idx in range(max_workers):
-            task = asyncio.create_task(self._worker_loop(idx), name=f"clipforge-worker-{idx}")
-            self._workers.append(task)
-        self._started = True
+            max_workers = max(1, int(getattr(settings, "QUEUE_MAX_CONCURRENT_JOBS", 2) or 2))
+            for idx in range(max_workers):
+                task = asyncio.create_task(self._worker_loop(idx), name=f"clipforge-worker-{idx}")
+                self._workers.append(task)
+            self._started = True
 
     async def enqueue(
         self,
@@ -128,9 +137,9 @@ class SmartJobQueue:
                 "enqueued_mono": time.perf_counter(),
                 "dedup_key": dedup_key,
             }
+            await asyncio.to_thread(upsert_queue_job, job)
             self._active_keys.add(dedup_key)
             self._queued_jobs[dedup_key] = job
-            upsert_queue_job(job)
 
             seq = next(self._seq)
             await self._queue.put((int(priority), seq, job))
@@ -157,7 +166,7 @@ class SmartJobQueue:
                 queue_wait_ms = max(0.0, (time.perf_counter() - job["enqueued_mono"]) * 1000.0)
                 job["status"] = "running"
                 job["started_at"] = datetime.now(timezone.utc).isoformat()
-                upsert_queue_job(job)
+                await asyncio.to_thread(upsert_queue_job, job)
 
                 handler = self._handlers.get(job["job_type"])
                 if handler is None:
@@ -167,7 +176,7 @@ class SmartJobQueue:
                 last_err = ""
                 for attempt in range(1, job["max_retries"] + 2):
                     job["attempts"] = attempt
-                    upsert_queue_job(job)
+                    await asyncio.to_thread(upsert_queue_job, job)
                     try:
                         run_ctx = {
                             "job_id": job["id"],
@@ -194,14 +203,14 @@ class SmartJobQueue:
                 job["completed_at"] = datetime.now(timezone.utc).isoformat()
                 if not success:
                     job["last_error"] = last_err[:500]
-                upsert_queue_job(job)
+                await asyncio.to_thread(upsert_queue_job, job)
             except asyncio.CancelledError:
                 raise
             except Exception as outer_exc:
                 job["status"] = "failed"
                 job["completed_at"] = datetime.now(timezone.utc).isoformat()
                 job["last_error"] = str(outer_exc)[:500]
-                upsert_queue_job(job)
+                await asyncio.to_thread(upsert_queue_job, job)
             finally:
                 async with self._lock:
                     self._running_jobs.pop(dedup_key, None)

@@ -54,6 +54,8 @@ import type {
   SubtitleFont,
   SubtitleOutline,
   SubtitlePosition,
+  ExportPreset,
+  ClipReviewStatus,
 } from '@/types';
 
 const PRESETS: { id: EditingPreset; name: string; desc: string }[] = [
@@ -64,6 +66,15 @@ const PRESETS: { id: EditingPreset; name: string; desc: string }[] = [
   { id: 'funny', name: 'Funny', desc: 'Bright punchy tone & quick pacing' },
   { id: 'educational', name: 'Educational', desc: 'Crisp studio look & readable text' },
 ];
+
+const POINT_LABELS: Record<string, string> = {
+  hook: 'Opening (20)', audience_interest: 'Audience interest (20)', context: 'Context (20)',
+  retention: 'Retention (15)', entertainment: 'Entertainment (10)', payoff: 'Payoff (10)', media_quality: 'Media quality (5)',
+};
+
+function cueKey(cue: SubtitleCue) {
+  return [cue.start.toFixed(3), cue.end.toFixed(3)].join(':');
+}
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -155,6 +166,11 @@ function EditorContent() {
 
   // Editor State
   const [title, setTitle] = useState('');
+  const [exportPreset, setExportPreset] = useState<ExportPreset>('custom');
+  const [reviewStatus, setReviewStatus] = useState<ClipReviewStatus>('pending');
+  const [hookText, setHookText] = useState('');
+  const [backgroundMusic, setBackgroundMusic] = useState(false);
+  const [captionEdits, setCaptionEdits] = useState<Record<string, string>>({});
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(30);
   const [preset, setPreset] = useState<EditingPreset>('podcast');
@@ -209,6 +225,11 @@ function EditorContent() {
         const c: Clip = res.data;
         setClip(c);
         setTitle(c.title || 'Clip');
+        setExportPreset(c.editorial?.export_preset ?? 'custom');
+        setReviewStatus(c.editorial?.review_status ?? 'pending');
+        setHookText(c.editorial?.hook_text ?? '');
+        setBackgroundMusic(c.editorial?.background_music ?? false);
+        setCaptionEdits(c.editorial?.caption_edits ?? {});
         setStartTime(c.start_time || 0);
         setEndTime(c.end_time || 30);
         setPreset((c.preset as EditingPreset) || 'podcast');
@@ -277,11 +298,17 @@ function EditorContent() {
     )
   );
 
+  const captionsEdited = JSON.stringify(captionEdits) !== JSON.stringify(clip?.editorial?.caption_edits ?? {});
   const isDirty = Boolean(
     clip && (
       framingOrTrimDirty ||
       subtitleSettingsDirty ||
       title !== (clip.title || '') ||
+      exportPreset !== (clip.editorial?.export_preset ?? 'custom') ||
+      reviewStatus !== (clip.editorial?.review_status ?? 'pending') ||
+      hookText !== (clip.editorial?.hook_text ?? '') ||
+      backgroundMusic !== (clip.editorial?.background_music ?? false) ||
+      captionsEdited ||
       removeSilence !== (clip.remove_silence ?? false) ||
       normalizeAudio !== (clip.normalize_audio ?? true)
     )
@@ -291,7 +318,7 @@ function EditorContent() {
   const showLiveSourcePreview = Boolean(
     canUseSourcePreview && (
       previewMode === 'source' ||
-      (previewMode === 'auto' && (framingOrTrimDirty || subtitleSettingsDirty || cropMode === 'manual' || !clip?.video_url))
+      (previewMode === 'auto' && (framingOrTrimDirty || subtitleSettingsDirty || captionsEdited || cropMode === 'manual' || !clip?.video_url))
     )
   );
 
@@ -344,13 +371,17 @@ function EditorContent() {
     ? `${clip.id}:${clip.start_time.toFixed(2)}:${clip.end_time.toFixed(2)}:${clip.aspect_ratio}:${clip.subtitle_language || 'en'}`
     : '';
   const hasSavedCues = Boolean(clip?.has_captions && Array.isArray(clip?.subtitle_cues) && clip.subtitle_cues.length > 0);
-  const subtitleCues: SubtitleCue[] = !clip || !captionsEnabled
+  const baseSubtitleCues: SubtitleCue[] = !clip || !captionsEnabled
     ? []
     : trimCueKey === savedCueKey && hasSavedCues
     ? (clip.subtitle_cues || [])
     : trimmedSubtitleCues?.key === trimCueKey
     ? trimmedSubtitleCues.cues
     : (Array.isArray(clip.subtitle_cues) ? clip.subtitle_cues : []);
+  const subtitleCues = baseSubtitleCues.map((cue) => {
+    const text = captionEdits[cueKey(cue)]?.trim();
+    return text && text !== cue.text ? { ...cue, text, words: [] } : cue;
+  });
 
   useEffect(() => {
     if (!clip || !captionsEnabled || endTime <= startTime) return;
@@ -381,7 +412,7 @@ function EditorContent() {
     };
   }, [clip, captionsEnabled, startTime, endTime, aspectRatio, subtitleLanguage, trimCueKey, savedCueKey, hasSavedCues, trimmedSubtitleCues]);
 
-  const handleSave = async () => {
+  const handleSave = async (forceRender = false) => {
     if (endTime <= startTime) {
       alert('End time must be greater than start time.');
       return;
@@ -391,6 +422,7 @@ function EditorContent() {
       setSavedSuccess(false);
       const payload: Record<string, any> = {
         title,
+        force_render: forceRender,
         start_time: startTime,
         end_time: endTime,
         preset,
@@ -412,6 +444,16 @@ function EditorContent() {
         normalize_audio: normalizeAudio,
         crop_mode: cropMode,
       };
+      if (exportPreset !== (clip?.editorial?.export_preset ?? 'custom')) payload.export_preset = exportPreset;
+      if (reviewStatus !== (clip?.editorial?.review_status ?? 'pending')) payload.review_status = reviewStatus;
+      if (hookText !== (clip?.editorial?.hook_text ?? '')) payload.hook_text = hookText;
+      if (backgroundMusic !== (clip?.editorial?.background_music ?? false)) payload.background_music = backgroundMusic;
+      if (captionsEdited) {
+        const activeKeys = new Set(baseSubtitleCues.map(cueKey));
+        payload.caption_edits = Object.fromEntries(Object.entries(captionEdits).filter(
+          ([key, text]) => activeKeys.has(key) && text.trim(),
+        ));
+      }
       if (cropMode === 'manual') {
         payload.speaker_x_norm = Number(cropX.toFixed(4));
         payload.crop_y_norm = Number(cropY.toFixed(4));
@@ -420,6 +462,12 @@ function EditorContent() {
       const res = await api.put(`/clips/${clipId}`, payload);
       const updated: Clip = res.data;
       setClip(updated);
+      setExportPreset(updated.editorial?.export_preset ?? 'custom');
+      setReviewStatus(updated.editorial?.review_status ?? 'pending');
+      setHookText(updated.editorial?.hook_text ?? '');
+      setBackgroundMusic(updated.editorial?.background_music ?? false);
+      setCaptionEdits(updated.editorial?.caption_edits ?? {});
+      setAspectRatio(updated.aspect_ratio);
       setCropMode(updated.crop_mode === 'manual' ? 'manual' : 'auto');
       setCropX(typeof updated.speaker_x_norm === 'number' ? updated.speaker_x_norm : cropX);
       setCropY(typeof updated.crop_y_norm === 'number' ? updated.crop_y_norm : cropY);
@@ -584,7 +632,7 @@ function EditorContent() {
                 )}
                 {isDirty && (
                   <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-800 border border-amber-500/30">
-                    Unsaved edits — click Save &amp; Render
+                    Unsaved edits
                   </span>
                 )}
               </div>
@@ -596,24 +644,24 @@ function EditorContent() {
 
           <div className="flex items-center gap-3">
             <button
-              onClick={handleSave}
+              onClick={() => void handleSave()}
               disabled={saving}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#141611] hover:bg-[#272a20] font-bold text-xs text-white shadow-md transition-all disabled:opacity-50"
             >
               {saving ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#d4fa4a]" />
-                  Rendering...
+                  Saving…
                 </>
               ) : savedSuccess ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-[#d4fa4a]" />
-                  Rendered &amp; Saved!
+                  Saved
                 </>
               ) : (
                 <>
                   <Save className="w-3.5 h-3.5 text-[#d4fa4a]" />
-                  Save &amp; Re-render
+                  Save
                 </>
               )}
             </button>
@@ -806,7 +854,12 @@ function EditorContent() {
                     return (
                       <div
                         key={`${previewCue.start.toFixed(2)}-${previewCue.text}`}
-                        style={liveSubtitlePreview.positionStyle}
+                        style={{
+                          ...liveSubtitlePreview.positionStyle,
+                          ...(aspectRatio === '9:16' && subtitlePosition === 'bottom' && exportPreset !== 'custom'
+                            ? { bottom: exportPreset === 'instagram_reels' ? '24%' : '18%' }
+                            : {}),
+                        }}
                         className="pointer-events-none absolute flex flex-col items-center text-center z-20"
                       >
                         {previewCue.speaker && (
@@ -824,7 +877,12 @@ function EditorContent() {
                               return (
                                 <span
                                   key={`${wi}-${w.start}`}
-                                  style={isHighlighted ? liveSubtitlePreview.active : liveSubtitlePreview.base}
+                                  style={{
+                                    ...(isHighlighted ? liveSubtitlePreview.active : liveSubtitlePreview.base),
+                                    ...(subtitleWordHighlight && clip?.editorial?.keywords?.includes(
+                                      w.word.toLowerCase().replace(/[^\p{L}\p{N}_]/gu, '')
+                                    ) ? { fontWeight: 700 } : {}),
+                                  }}
                                 >
                                   {w.word}
                                   {wi < previewCue.words.length - 1 ? ' ' : ''}
@@ -924,6 +982,123 @@ function EditorContent() {
                 className="w-full px-4 py-2.5 rounded-2xl bg-white border border-[#141611]/10 text-sm text-[#141611] focus:outline-none focus:border-[#84cc16] transition-colors"
               />
             </div>
+
+            <section className="cf-card rounded-3xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-sm font-extrabold text-[#141611]">Editorial review</h2>
+                {clip?.editorial?.score_breakdown && (
+                  <span className="text-xs font-bold text-[#4d7c0f]">
+                    {clip.engagement_score}/100 · {clip.editorial.score_basis === 'model_estimate' ? 'AI estimate' : clip.editorial.score_basis === 'visual_only' ? 'Media checks' : 'Local estimate'}
+                  </span>
+                )}
+              </div>
+              {clip?.editorial?.score_breakdown && (
+                <details className="text-xs text-[#3c3f34]">
+                  <summary className="cursor-pointer font-semibold">Score breakdown</summary>
+                  <dl className="mt-2 grid grid-cols-2 gap-2">
+                    {Object.entries(clip.editorial.score_breakdown).map(([key, value]) => (
+                      <div key={key} className="flex justify-between gap-2">
+                        <dt>{POINT_LABELS[key] ?? key}</dt><dd>{value ?? 'Pending'}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {Boolean(Object.keys(clip.editorial.retention_phases ?? {}).length) && (
+                    <dl className="mt-3 grid grid-cols-2 gap-2 border-t border-[#141611]/10 pt-3">
+                      {Object.entries(clip.editorial.retention_phases ?? {}).map(([key, value]) => (
+                        <div key={key} className="flex justify-between gap-2">
+                          <dt>{({ first_3_seconds: 'First 3 seconds', first_5_seconds: 'First 5 seconds', middle: 'Middle', ending: 'Ending' } as Record<string, string>)[key] ?? key}</dt>
+                          <dd>{value.toFixed(1)}/10</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                </details>
+              )}
+              {clip?.editorial?.hook_quote && (
+                <blockquote className="border-l-2 border-[#84cc16] px-2 text-sm text-[#3c3f34]">
+                  {clip.editorial.hook_quote}
+                </blockquote>
+              )}
+              <label className="block text-xs font-semibold text-[#5a5c50]">
+                Hook text for review
+                <input value={hookText} maxLength={180} onChange={(event) => setHookText(event.target.value)}
+                  placeholder={clip?.editorial?.hook_suggestion || 'Optional hook suggestion'}
+                  className="mt-1 w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2" />
+              </label>
+              {canUseSourcePreview && Boolean(clip?.candidate_moments?.length) && (
+                <label className="block text-xs font-semibold text-[#5a5c50]">
+                  Alternative moment
+                  <select
+                    value={clip?.candidate_moments?.findIndex((moment) => moment.start_time === startTime && moment.end_time === endTime) ?? -1}
+                    onChange={(event) => {
+                      const moment = clip?.candidate_moments?.[Number(event.target.value)];
+                      if (!moment) return;
+                      setStartTime(moment.start_time);
+                      setEndTime(moment.end_time);
+                      setTitle(moment.title);
+                      setCaptionEdits({});
+                      setReviewStatus('pending');
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2"
+                  >
+                    <option value={-1}>Current range</option>
+                    {clip?.candidate_moments?.map((moment, index) => (
+                      <option key={[moment.start_time, moment.end_time].join(':')} value={index}>
+                        {moment.start_time.toFixed(1)}–{moment.end_time.toFixed(1)}s · {moment.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <div className="grid grid-cols-2 gap-3">
+                <label className="text-xs font-semibold text-[#5a5c50]">
+                  Review status
+                  <select value={reviewStatus} onChange={(event) => setReviewStatus(event.target.value as ClipReviewStatus)}
+                    className="mt-1 w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2">
+                    <option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option>
+                  </select>
+                </label>
+                <label className="text-xs font-semibold text-[#5a5c50]">
+                  Export format
+                  <select value={exportPreset} onChange={(event) => {
+                    const next = event.target.value as ExportPreset;
+                    setExportPreset(next);
+                    if (next !== 'custom') setAspectRatio('9:16');
+                  }} className="mt-1 w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2">
+                    <option value="custom">Custom</option>
+                    <option value="youtube_shorts">YouTube Shorts · HD plan</option>
+                    <option value="instagram_reels">Instagram Reels · HD plan</option>
+                  </select>
+                </label>
+              </div>
+              <div className="flex items-center justify-between gap-3 text-xs">
+                <label className="flex items-center gap-2" title="Uses the audio track configured on the server">
+                  <input type="checkbox" checked={backgroundMusic} onChange={(event) => setBackgroundMusic(event.target.checked)} />
+                  Background music
+                </label>
+                {canUseSourcePreview && (
+                  <button type="button" onClick={() => void handleSave(true)} disabled={saving}
+                    className="rounded-full border border-[#141611]/15 px-3 py-1.5 font-bold disabled:opacity-50">
+                    Re-render clip
+                  </button>
+                )}
+              </div>
+              {canUseSourcePreview && baseSubtitleCues.length > 0 && (
+                <details className="text-xs">
+                  <summary className="cursor-pointer font-semibold">Correct caption text</summary>
+                  <div className="mt-2 max-h-64 space-y-2 overflow-y-auto">
+                    {baseSubtitleCues.map((cue) => (
+                      <label key={cueKey(cue)} className="block">
+                        <span className="text-[#66685c]">{cue.start.toFixed(2)}s</span>
+                        <input value={captionEdits[cueKey(cue)] ?? cue.text} maxLength={180}
+                          onChange={(event) => setCaptionEdits((prior) => ({ ...prior, [cueKey(cue)]: event.target.value }))}
+                          className="mt-0.5 block w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2" />
+                      </label>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </section>
 
             {/* Trimming & Timestamps */}
             <div className="cf-card p-5 rounded-3xl">

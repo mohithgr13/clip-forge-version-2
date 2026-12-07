@@ -270,6 +270,8 @@ def init_db() -> None:
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()
             }
+            if "editorial_json" not in existing_cols:
+                conn.execute("ALTER TABLE clips ADD COLUMN editorial_json TEXT")
             if "subtitle_font_size" not in existing_cols:
                 conn.execute("ALTER TABLE clips ADD COLUMN subtitle_font_size INTEGER DEFAULT 44")
             if "subtitle_font" not in existing_cols:
@@ -326,6 +328,13 @@ def init_db() -> None:
             vid_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(videos)").fetchall()
             }
+            if "submission_json" not in vid_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN submission_json TEXT")
+            metric_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(pipeline_metrics)").fetchall()
+            }
+            if "details_json" not in metric_cols:
+                conn.execute("ALTER TABLE pipeline_metrics ADD COLUMN details_json TEXT")
             if "clips_ready" not in vid_cols:
                 conn.execute("ALTER TABLE videos ADD COLUMN clips_ready INTEGER DEFAULT 0")
             if "is_live" not in vid_cols:
@@ -630,9 +639,9 @@ def upsert_video(video: Dict[str, Any]) -> None:
                     filepath, subtitle_file, file_size, duration, resolution, status,
                     progress, current_step, message, clips_count, clips_ready, is_live,
                     first_clip_ready_ms, perf_summary_json, credit_charged,
-                    transcript_json, created_at, updated_at
+                    transcript_json, created_at, updated_at, submission_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     filename=excluded.filename,
@@ -652,7 +661,8 @@ def upsert_video(video: Dict[str, Any]) -> None:
                     perf_summary_json=excluded.perf_summary_json,
                     credit_charged=excluded.credit_charged,
                     transcript_json=excluded.transcript_json,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    submission_json=excluded.submission_json
                 """,
                 (
                     video["id"],
@@ -680,6 +690,10 @@ def upsert_video(video: Dict[str, Any]) -> None:
                     transcript_json,
                     _to_iso(video.get("created_at") or datetime.now()),
                     _to_iso(video.get("updated_at")),
+                    json.dumps({
+                        key: video[key] for key in ("submitted_at", "ingestion_ms", "max_duration_minutes")
+                        if key in video
+                    }),
                 ),
             )
 
@@ -711,9 +725,9 @@ def upsert_clip(clip: Dict[str, Any]) -> None:
                     subtitle_font_size, subtitle_font,
                     subtitle_text_color, subtitle_highlight_color, subtitle_bg_color,
                     subtitle_outline, subtitle_position, subtitle_animation, subtitle_word_highlight,
-                    subtitle_language, crop_y_norm, crop_zoom, crop_mode, crop_keyframes_json
+                    subtitle_language, crop_y_norm, crop_zoom, crop_mode, crop_keyframes_json, editorial_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     description=excluded.description,
@@ -753,6 +767,7 @@ def upsert_clip(clip: Dict[str, Any]) -> None:
                     crop_y_norm=excluded.crop_y_norm,
                     crop_zoom=excluded.crop_zoom,
                     crop_mode=excluded.crop_mode,
+                    editorial_json=excluded.editorial_json,
                     crop_keyframes_json=excluded.crop_keyframes_json,
                     transcript_excerpt=excluded.transcript_excerpt,
                     video_url=excluded.video_url,
@@ -807,6 +822,7 @@ def upsert_clip(clip: Dict[str, Any]) -> None:
                     float(clip.get("crop_zoom", 1.0)),
                     str(clip.get("crop_mode") or "auto"),
                     kfs_json,
+                    json.dumps(clip["editorial"]) if clip.get("editorial") else None,
                 ),
             )
 
@@ -959,6 +975,7 @@ def load_initial_state() -> Tuple[Dict[str, Dict], Dict[str, Dict], Dict[str, Di
                     "perf_summary": (json.loads(r["perf_summary_json"]) if "perf_summary_json" in r.keys() and r["perf_summary_json"] else {}),
                     "credit_charged": int(r["credit_charged"] or 0),
                     "transcript": json.loads(r["transcript_json"]) if r["transcript_json"] else None,
+                    **(json.loads(r["submission_json"]) if r["submission_json"] else {}),
                     "created_at": _from_iso(r["created_at"]) or datetime.now(),
                     "updated_at": _from_iso(r["updated_at"]),
                 }
@@ -986,6 +1003,7 @@ def load_initial_state() -> Tuple[Dict[str, Dict], Dict[str, Dict], Dict[str, Di
                     "information_value": float(r["information_value"] or 0.0),
                     "reasoning": r["reasoning"] or "",
                     "quality_report": json.loads(r["quality_report_json"]) if r["quality_report_json"] else None,
+                    "editorial": json.loads(r["editorial_json"]) if r["editorial_json"] else None,
                     "preset": r["preset"] or "podcast",
                     "aspect_ratio": r["aspect_ratio"] or "9:16",
                     "caption_template": r["caption_template"] or "karaoke",
@@ -1032,9 +1050,9 @@ def record_pipeline_metric(metric: Dict[str, Any]) -> None:
                     id, project_id, user_id, job_type, source_duration_sec, clips_generated,
                     encoder_used, worker_count, queue_wait_ms, ingestion_ms, audio_extract_ms,
                     transcription_ms, analysis_ms, render_ms, upload_ms, first_clip_ready_ms,
-                    total_ms, cpu_percent, gpu_percent, ram_used_mb, ram_percent, status, created_at
+                    total_ms, cpu_percent, gpu_percent, ram_used_mb, ram_percent, status, created_at, details_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     clips_generated=excluded.clips_generated,
                     encoder_used=excluded.encoder_used,
@@ -1052,7 +1070,8 @@ def record_pipeline_metric(metric: Dict[str, Any]) -> None:
                     gpu_percent=excluded.gpu_percent,
                     ram_used_mb=excluded.ram_used_mb,
                     ram_percent=excluded.ram_percent,
-                    status=excluded.status
+                    status=excluded.status,
+                    details_json=excluded.details_json
                 """,
                 (
                     row_id,
@@ -1078,6 +1097,7 @@ def record_pipeline_metric(metric: Dict[str, Any]) -> None:
                     float(metric.get("ram_percent") or 0.0),
                     metric.get("status") or "completed",
                     metric.get("created_at") or now_iso,
+                    json.dumps(metric.get("details")) if metric.get("details") else None,
                 ),
             )
 

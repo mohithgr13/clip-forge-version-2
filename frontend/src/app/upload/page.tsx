@@ -29,7 +29,7 @@ import {
   SUBTITLE_LANGUAGES,
   getSubtitlePreviewStyle,
 } from '@/lib/subtitleStyles';
-import type { Project, AspectRatio, EditingPreset, CaptionTemplate, SubtitleFont } from '@/types';
+import type { Project, AspectRatio, EditingPreset, CaptionTemplate, SubtitleFont, ExportPreset } from '@/types';
 import { YouTubeIcon } from '@/components/Icons';
 import Sidebar from '@/components/Sidebar';
 
@@ -112,6 +112,10 @@ export default function UploadPage() {
   const [subtitleFont, setSubtitleFont] = useState<SubtitleFont>('auto');
   const [subtitleLanguage, setSubtitleLanguage] = useState('en');
   const [maxClips, setMaxClips] = useState(5);
+  const [exportPreset, setExportPreset] = useState<ExportPreset>('custom');
+  const [preRoll, setPreRoll] = useState(0.2);
+  const [postRoll, setPostRoll] = useState(0.35);
+  const [backgroundMusic, setBackgroundMusic] = useState(false);
   const [addCaptions, setAddCaptions] = useState(true);
   const [addZoom, setAddZoom] = useState(true);
   const [normalizeAudio, setNormalizeAudio] = useState(true);
@@ -124,28 +128,33 @@ export default function UploadPage() {
   const isValidUrlSubmission = Boolean(detectedVideoId) || (isLiveSubmission && isSupportedStreamUrl(youtubeUrl));
   const captionPreview = getSubtitlePreviewStyle(captionTemplate, subtitleFont, subtitleFontSize, 0.45);
 
+  const generationPrefs = () => ({
+    aspect_ratio: aspectRatio,
+    preset,
+    caption_template: captionTemplate,
+    subtitle_font_size: subtitleFontSize,
+    subtitle_font: subtitleFont,
+    subtitle_language: subtitleLanguage,
+    max_clips: maxClips,
+    export_preset: exportPreset,
+    pre_roll_seconds: preRoll,
+    post_roll_seconds: postRoll,
+    background_music: backgroundMusic,
+    add_captions: addCaptions,
+    add_zoom: addZoom,
+    normalize_audio: normalizeAudio,
+    remove_silence: removeSilence,
+    delete_source_after_clipping: deleteSourceAfterClipping,
+  });
+
   const saveGenerationPrefs = (projectId: string) => {
     try {
       sessionStorage.setItem(
         `clipforge_gen_config_${projectId}`,
-        JSON.stringify({
-          project_id: projectId,
-          aspect_ratio: aspectRatio,
-          preset,
-          caption_template: captionTemplate,
-          subtitle_font_size: subtitleFontSize,
-          subtitle_font: subtitleFont,
-          subtitle_language: subtitleLanguage,
-          max_clips: maxClips,
-          add_captions: addCaptions,
-          add_zoom: addZoom,
-          normalize_audio: normalizeAudio,
-          remove_silence: removeSilence,
-          delete_source_after_clipping: deleteSourceAfterClipping,
-        })
+        JSON.stringify({ project_id: projectId, ...generationPrefs() })
       );
     } catch {
-      // Ignore storage errors cleanly
+      // Storage may be disabled by the browser.
     }
   };
 
@@ -225,9 +234,10 @@ export default function UploadPage() {
       const { data } = await api.post<Project & { project_id?: string }>('/projects/youtube', {
         url: youtubeUrl,
         title: youtubeTitle || undefined,
-        max_duration_minutes: maxDurationMinutes,
+        max_duration_minutes: isLiveSubmission ? maxDurationMinutes : undefined,
         is_live: isLiveSubmission,
         subtitle_language: subtitleLanguage,
+        generation: isLiveSubmission ? undefined : generationPrefs(),
       });
       const pid = data.project_id || data.id;
       saveGenerationPrefs(pid);
@@ -456,6 +466,37 @@ export default function UploadPage() {
               </div>
             )}
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label className="text-xs font-semibold text-[#5a5c50]">
+                Export format
+                <select
+                  value={exportPreset}
+                  onChange={(event) => {
+                    const next = event.target.value as ExportPreset;
+                    setExportPreset(next);
+                    if (next !== 'custom') setAspectRatio('9:16');
+                  }}
+                  className="mt-1 block w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2"
+                >
+                  <option value="custom">Custom</option>
+                  <option value="youtube_shorts">YouTube Shorts · 1080 × 1920 (HD plan)</option>
+                  <option value="instagram_reels">Instagram Reels · 1080 × 1920 (HD plan)</option>
+                </select>
+              </label>
+              <label className="text-xs font-semibold text-[#5a5c50]">
+                Pre-roll (seconds)
+                <input type="number" min={0} max={3} step={0.05} value={preRoll}
+                  onChange={(event) => setPreRoll(Math.max(0, Math.min(3, Number(event.target.value))))}
+                  className="mt-1 block w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2" />
+              </label>
+              <label className="text-xs font-semibold text-[#5a5c50]">
+                Post-roll (seconds)
+                <input type="number" min={0} max={3} step={0.05} value={postRoll}
+                  onChange={(event) => setPostRoll(Math.max(0, Math.min(3, Number(event.target.value))))}
+                  className="mt-1 block w-full rounded-xl border border-[#141611]/10 bg-white px-3 py-2" />
+              </label>
+            </div>
+
             <div className="flex flex-wrap gap-5 pt-3 border-t border-[#141611]/10 text-xs font-medium text-[#3c3f34]">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={addZoom} onChange={(e) => setAddZoom(e.target.checked)} className="accent-[#65a30d] w-4 h-4" />
@@ -466,6 +507,10 @@ export default function UploadPage() {
                 <input type="checkbox" checked={normalizeAudio} onChange={(e) => setNormalizeAudio(e.target.checked)} className="accent-[#65a30d] w-4 h-4" />
                 <Volume2 className="w-3.5 h-3.5 text-[#4d7c0f]" />
                 Audio Loudness Normalization
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer" title="Requires an audio file configured on the server">
+                <input type="checkbox" checked={backgroundMusic} onChange={(event) => setBackgroundMusic(event.target.checked)} className="accent-[#65a30d]" />
+                Background music
               </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={removeSilence} onChange={(e) => setRemoveSilence(e.target.checked)} className="accent-[#65a30d] w-4 h-4" />

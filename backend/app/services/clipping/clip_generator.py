@@ -12,12 +12,15 @@ Features:
 """
 import asyncio
 import inspect
+import logging
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from app.core.config import settings
 from app.services.clipping.face_tracker import analyze_clip_framing, detect_speaker_center
@@ -29,6 +32,8 @@ from app.services.rendering.ffmpeg_optimizer import (
     detect_hardware_profile,
 )
 
+
+logger = logging.getLogger(__name__)
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([\d.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([\d.]+)")
@@ -422,25 +427,50 @@ def _build_caption_chunks(
     return []
 
 
+def _apply_caption_edits(chunks, edits):
+    if not edits:
+        return chunks
+    for chunk in chunks:
+        key = f"{chunk['start']:.3f}:{chunk['end']:.3f}"
+        edited = edits.get(key)
+        if edited:
+            chunk["text"] = edited
+            tokens = edited.split()
+            if len(tokens) == len(chunk.get("words", [])):
+                chunk["words"] = [
+                    {**word, "word": token} for word, token in zip(chunk["words"], tokens)
+                ]
+            else:
+                # Preserve cue timing when the edit cannot align each replacement word.
+                chunk["words"] = []
+    return chunks
+
+
 def build_preview_caption_cues(
     transcript: Optional[Dict],
     clip_start: float,
     clip_end: float,
     aspect_ratio: str = "9:16",
     fallback_text: str = "",
+    caption_edits: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Return exact subtitle cues (same logic as ASS/SRT renderer) for frontend preview parity."""
-    return _build_caption_chunks(
+    return _apply_caption_edits(_build_caption_chunks(
         transcript=transcript,
         clip_start=clip_start,
         clip_end=clip_end,
         fallback_text=fallback_text,
         aspect_ratio=aspect_ratio,
-    )
+    ), caption_edits)
 
 
-def _detect_keep_spans(source_path: str, start_time: float, duration: float) -> List[Tuple[float, float]]:
-    """Detect non-silent intervals inside [start_time, start_time + duration] for tight pacing."""
+def _detect_keep_spans(
+    source_path: str,
+    start_time: float,
+    duration: float,
+    speech_spans: List[Tuple[float, float]],
+) -> List[Tuple[float, float]]:
+    """Trim long detected pauses, keeping any low-volume speech in the transcript."""
     try:
         cmd = [
             "ffmpeg", "-ss", f"{start_time:.3f}", "-i", source_path,
@@ -460,8 +490,12 @@ def _detect_keep_spans(source_path: str, start_time: float, duration: float) -> 
                 # Leave 0.15s natural breathing room around cuts
                 trim_s = cur_start + 0.15
                 trim_e = s_end - 0.15
-                if trim_e - trim_s >= 0.35:
-                    silences.append((max(0.0, trim_s), min(duration, trim_e)))
+                trim_s = max(0.0, trim_s)
+                trim_e = min(duration, trim_e)
+                if trim_e - trim_s >= 0.35 and not any(
+                    start < trim_e and end > trim_s for start, end in speech_spans
+                ):
+                    silences.append((trim_s, trim_e))
                 cur_start = None
 
         if not silences:
@@ -470,10 +504,10 @@ def _detect_keep_spans(source_path: str, start_time: float, duration: float) -> 
         keep: List[Tuple[float, float]] = []
         cursor = 0.0
         for ss, se in silences:
-            if ss - cursor >= 0.35:
+            if ss > cursor:
                 keep.append((cursor, ss))
             cursor = se
-        if duration - cursor >= 0.35:
+        if duration > cursor:
             keep.append((cursor, duration))
 
         kept_dur = sum(b - a for a, b in keep)
@@ -719,6 +753,7 @@ def _template_style_line(
     position: str = "bottom",
     word_highlight: bool = True,
     has_non_latin: bool = False,
+    export_preset: str = "custom",
 ) -> str:
     """Return ASS [V4+ Styles] line matched to template + full user customization."""
     spec = _SUBTITLE_STYLE_PRESETS.get(template, _SUBTITLE_STYLE_PRESETS["karaoke"])
@@ -779,7 +814,11 @@ def _template_style_line(
         mv_base = spec["margin_v_vert"] if is_vertical else spec["margin_v_land"]
         mv = max(24, int(round(mv_base * (th / 1280.0))))
 
-    margin_lr = max(40, int(round(tw * 0.06)))
+    if is_vertical and export_preset == "instagram_reels" and pos == "bottom":
+        mv = max(mv, round(th * 0.24))
+    elif is_vertical and export_preset == "youtube_shorts" and pos == "bottom":
+        mv = max(mv, round(th * 0.18))
+    margin_lr = max(40, round(tw * (0.12 if export_preset == "instagram_reels" else 0.06)))
 
     return (
         f"Style: Default,{font_name},{fs},"
@@ -812,6 +851,9 @@ def _generate_subtitles(
     watermark: bool = False,
     keep_spans: Optional[List[Tuple[float, float]]] = None,
     fallback_text: str = "",
+    export_preset: str = "custom",
+    caption_edits: Optional[Dict[str, str]] = None,
+    keywords: Optional[List[str]] = None,
 ) -> Dict[str, Optional[str]]:
     """Generate SRT + word-by-word ASS subtitles (and watermark layer when plan requires)."""
     srt_path = output_dir / f"{stem}.srt"
@@ -824,6 +866,7 @@ def _generate_subtitles(
         if add_captions
         else []
     )
+    chunks = _apply_caption_edits(chunks, caption_edits)
     if chunks and keep_spans and len(keep_spans) > 1:
         chunks = _remap_chunks_to_spans(chunks, keep_spans)
 
@@ -860,6 +903,7 @@ def _generate_subtitles(
         position=subtitle_position,
         word_highlight=subtitle_word_highlight,
         has_non_latin=has_non_latin,
+        export_preset=export_preset,
     )
     anim_tag = _resolve_animation_tag(caption_template, subtitle_animation)
     wm_fs = max(18, int(round(24 * (th / 1280.0))))
@@ -879,6 +923,7 @@ Style: Watermark,Arial,{wm_fs},&H80FFFFFF,&H80FFFFFF,&H60000000,&H00000000,-1,0,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events: List[str] = []
+    emphasized = set(keywords or [])
     for c in chunks:
         words = c.get("words") or []
         if subtitle_word_highlight and words:
@@ -888,6 +933,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if use_upper:
                     txt = txt.upper()
                 cs = max(4, int(round(w["dur"] * 100)))
+                key = re.sub(r"[^\w]", "", w["word"].casefold())
+                if key in emphasized:
+                    txt = f"{{\\b700}}{txt}{{\\b{spec['bold']}}}"
                 k_parts.append(f"{{\\k{cs}}}{txt}")
             line_txt = " ".join(k_parts)
         else:
@@ -1193,6 +1241,41 @@ def _generate_thumbnail(
         pass
 
 
+def _music_filter(voice, duration):
+    fade = min(0.3, duration / 4)
+    bed = f"[1:a:0]volume=0.09,afade=t=in:d={fade:.3f},afade=t=out:st={duration - fade:.3f}:d={fade:.3f}"
+    if not voice:
+        return bed + "[mix]"
+    return (
+        f"{voice}asplit[dialogue][key];{bed}[bed];"
+        "[bed][key]sidechaincompress=threshold=0.035:ratio=8:attack=25:release=300[ducked];"
+        "[dialogue][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[mix]"
+    )
+
+
+def _run_render_process(cmd, timeout, cancel_event):
+    if cancel_event is None:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        deadline = time.monotonic() + timeout
+        try:
+            while not cancel_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd[0], timeout)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(0.5, remaining))
+                    return subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    continue
+            raise InterruptedError("Clip render cancelled.")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+
+
 def _render_once(
     source_path: str,
     src_w: int,
@@ -1220,12 +1303,16 @@ def _render_once(
     src_codec: str = "h264",
     has_audio: bool = True,
     watermark: bool = False,
+    precise_trim: bool = False,
+    music_path: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[subprocess.CompletedProcess, str, Optional[float]]:
+    attempt_timeout = settings.FFMPEG_HARDWARE_ATTEMPT_TIMEOUT_SECONDS if use_hardware else 600.0
     out_dur = sum(b - a for a, b in keep_spans)
     active_kfs = _remap_keyframes_to_spans(keyframes, keep_spans) if keyframes and len(keep_spans) > 1 else keyframes
 
-    # Fast lossless copy fast-path when no pixel transforms or captions are required
-    if check_keyframe_copy_eligible(
+    # Stream copy can move a cut to a keyframe. Speech needs the selected timestamps.
+    if not precise_trim and not music_path and check_keyframe_copy_eligible(
         source_codec=src_codec,
         aspect_ratio=aspect_ratio,
         src_w=src_w,
@@ -1251,7 +1338,7 @@ def _render_once(
             "-y",
             output_path,
         ]
-        copy_res = subprocess.run(copy_cmd, capture_output=True, text=True, timeout=180)
+        copy_res = _run_render_process(copy_cmd, 180, cancel_event)
         if copy_res.returncode == 0 and Path(output_path).exists() and Path(output_path).stat().st_size > 8192:
             return copy_res, "stream_copy", None
 
@@ -1280,6 +1367,7 @@ def _render_once(
 
     decode_prefix = build_decode_prefix(src_codec, allow_hw=use_hardware)
     use_concat = len(keep_spans) > 1
+    music_input = ["-stream_loop", "-1", "-i", music_path] if music_path else []
     script_path = Path(output_path).with_suffix(".filter.txt")
     try:
         if not use_concat:
@@ -1289,6 +1377,7 @@ def _render_once(
                 *decode_prefix,
                 "-ss", f"{start_time:.3f}",
                 "-i", source_path,
+                *music_input,
                 "-t", f"{duration:.3f}",
             ]
             if len(vf_str) > 16000:
@@ -1296,7 +1385,10 @@ def _render_once(
                 cmd.extend(["-/vf", str(script_path)])
             else:
                 cmd.extend(["-vf", vf_str])
-            if has_audio:
+            if music_path:
+                voice = f"[0:a]{af_tail}[voice];[voice]" if has_audio else ""
+                cmd.extend(["-filter_complex", _music_filter(voice, out_dur), "-map", "0:v:0", "-map", "[mix]", "-c:a", "aac", "-b:a", "128k"])
+            elif has_audio:
                 cmd.extend(["-af", af_tail, "-c:a", "aac", "-b:a", "128k"])
             else:
                 cmd.extend(["-an"])
@@ -1306,7 +1398,7 @@ def _render_once(
                 "-y",
                 output_path,
             ])
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            res = _run_render_process(cmd, attempt_timeout, cancel_event)
         else:
             # Synchronized multi-segment silence removal via filter_complex
             k = len(keep_spans)
@@ -1332,6 +1424,8 @@ def _render_once(
             else:
                 fc_parts.append(f"{''.join(concat_inputs)}concat=n={k}:v=1:a=0[vc]")
                 fc_parts.append(f"[vc]{vf_tail}[vout]")
+            if music_path:
+                fc_parts.append(_music_filter("[aout]" if has_audio else "", out_dur))
             fc_str = ";".join(fc_parts)
 
             cmd = [
@@ -1339,6 +1433,7 @@ def _render_once(
                 *decode_prefix,
                 "-ss", f"{start_time:.3f}",
                 "-i", source_path,
+                *music_input,
                 "-t", f"{duration:.3f}",
             ]
             if len(fc_str) > 16000:
@@ -1347,15 +1442,15 @@ def _render_once(
             else:
                 cmd.extend(["-filter_complex", fc_str])
             cmd.extend(["-map", "[vout]"])
-            if has_audio:
-                cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"])
+            if music_path or has_audio:
+                cmd.extend(["-map", "[mix]" if music_path else "[aout]", "-c:a", "aac", "-b:a", "128k"])
             cmd.extend([
                 *enc_args,
                 "-movflags", "+faststart",
                 "-y",
                 output_path,
             ])
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            res = _run_render_process(cmd, attempt_timeout, cancel_event)
 
         mean_db: Optional[float] = None
         if res.returncode == 0 and has_audio:
@@ -1401,9 +1496,15 @@ def _render_clip_sync(
     fallback_text: str = "",
     pre_checks: Optional[Dict[str, bool]] = None,
     source_meta: Optional[Dict[str, Any]] = None,
+    export_preset: str = "custom",
+    caption_edits: Optional[Dict[str, str]] = None,
+    background_music: bool = False,
+    keywords: Optional[List[str]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Render a clip with hardware acceleration, smart framing, QC, and transparent CPU fallback."""
     t_clip_start = time.perf_counter()
+    caption_work_ms = 0.0
     duration = max(1.0, float(end_time) - float(start_time))
     meta = source_meta or _probe_source_meta(source_path)
     src_w = int(meta.get("width") or 1280)
@@ -1442,17 +1543,25 @@ def _render_clip_sync(
         resolved_y = float(crop_y_norm if crop_y_norm is not None else 0.38)
         resolved_zoom = 1.0
 
-    keep_spans = (
-        _detect_keep_spans(source_path, start_time, duration)
-        if remove_silence
-        else [(0.0, duration)]
-    )
+    segments = (transcript or {}).get("segments") or []
+    keep_spans = [(0.0, duration)]
+    if remove_silence:
+        speech_spans = [
+            (segment["start"] - start_time, segment["end"] - start_time)
+            for segment in segments
+            if segment["end"] > start_time and segment["start"] < end_time
+        ]
+        keep_spans = _detect_keep_spans(source_path, start_time, duration, speech_spans)
 
-    has_speech = bool((transcript or {}).get("segments")) or bool(fallback_text.strip())
+    has_speech = bool(segments) or bool(fallback_text.strip())
     hw_prof = detect_hardware_profile()
     hw_avail = bool(hw_prof.get("hardware_accelerated"))
 
-    # Retry cascade: preserve full visual features on CPU fallback before ever degrading quality
+    music_path = settings.BACKGROUND_MUSIC_PATH.strip() if background_music else None
+    if background_music and (not music_path or not Path(music_path).is_file()):
+        raise ValueError("The configured background music file is unavailable.")
+
+    # Retry with CPU and simpler visual effects while keeping required captions/audio.
     attempts = [
         {"hw": hw_avail, "zoom": add_zoom, "spans": keep_spans, "use_ass": add_captions or watermark, "norm": normalize_audio, "dynamic_kfs": True},
     ]
@@ -1460,7 +1569,7 @@ def _render_clip_sync(
         attempts.append({"hw": False, "zoom": add_zoom, "spans": keep_spans, "use_ass": add_captions or watermark, "norm": normalize_audio, "dynamic_kfs": True})
     attempts.extend([
         {"hw": False, "zoom": False, "spans": [(0.0, duration)], "use_ass": add_captions or watermark, "norm": normalize_audio, "dynamic_kfs": False},
-        {"hw": False, "zoom": False, "spans": [(0.0, duration)], "use_ass": False, "norm": False, "dynamic_kfs": False},
+        {"hw": False, "zoom": False, "spans": [(0.0, duration)], "use_ass": add_captions or watermark, "norm": False, "dynamic_kfs": False},
     ])
 
     last_err = ""
@@ -1470,6 +1579,7 @@ def _render_clip_sync(
     retries_used = 0
 
     for idx, cfg in enumerate(attempts):
+        caption_started = time.perf_counter()
         sub_info = _generate_subtitles(
             transcript=transcript,
             clip_start=start_time,
@@ -1493,32 +1603,47 @@ def _render_clip_sync(
             watermark=watermark and cfg["use_ass"],
             keep_spans=cfg["spans"],
             fallback_text=fallback_text,
+            export_preset=export_preset,
+            caption_edits=caption_edits,
+            keywords=keywords,
         )
+        caption_work_ms += (time.perf_counter() - caption_started) * 1000
         srt_path_out = sub_info["srt_path"]
 
-        res, enc_name, mean_db = _render_once(
-            source_path=source_path,
-            src_w=src_w, src_h=src_h, tw=tw, th=th,
-            start_time=start_time, duration=duration,
-            output_path=output_path,
-            preset=preset, aspect_ratio=aspect_ratio,
-            speaker_x_norm=resolved_x,
-            add_zoom=cfg["zoom"],
-            normalize_audio=cfg["norm"],
-            keep_spans=cfg["spans"],
-            ass_path=sub_info["ass_path"] if cfg["use_ass"] else None,
-            crop_y_norm=resolved_y,
-            crop_zoom=resolved_zoom,
-            crop_mode=effective_mode,
-            keyframes=keyframes if cfg["dynamic_kfs"] else None,
-            content_bounds=content_bounds,
-            avoid_extra_zoom=avoid_extra_zoom,
-            use_hardware=cfg["hw"],
-            src_fps=src_fps,
-            src_codec=src_codec,
-            has_audio=has_audio,
-            watermark=watermark and cfg["use_ass"],
-        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Clip render cancelled.")
+        try:
+            res, enc_name, mean_db = _render_once(
+                source_path=source_path,
+                src_w=src_w, src_h=src_h, tw=tw, th=th,
+                start_time=start_time, duration=duration,
+                output_path=output_path,
+                preset=preset, aspect_ratio=aspect_ratio,
+                speaker_x_norm=resolved_x,
+                add_zoom=cfg["zoom"],
+                normalize_audio=cfg["norm"],
+                keep_spans=cfg["spans"],
+                ass_path=sub_info["ass_path"] if cfg["use_ass"] else None,
+                crop_y_norm=resolved_y,
+                crop_zoom=resolved_zoom,
+                crop_mode=effective_mode,
+                keyframes=keyframes if cfg["dynamic_kfs"] else None,
+                content_bounds=content_bounds,
+                avoid_extra_zoom=avoid_extra_zoom,
+                use_hardware=cfg["hw"],
+                src_fps=src_fps,
+                src_codec=src_codec,
+                has_audio=has_audio,
+                watermark=watermark and cfg["use_ass"],
+                precise_trim=has_speech,
+                music_path=music_path,
+                cancel_event=cancel_event,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = "Hardware encoder stalled" if cfg["hw"] else "FFmpeg render timed out"
+            retries_used = idx + 1
+            logger.warning("%s; retrying with the remaining render presets", last_err)
+            continue
         encoder_used = enc_name
         if res.returncode != 0:
             last_err = (res.stderr or "")[-400:]
@@ -1535,6 +1660,8 @@ def _render_clip_sync(
             has_speech_transcript=has_speech,
             pre_checks=pre_checks,
             precomputed_mean_db=mean_db,
+            expected_audio=has_audio or bool(music_path),
+            expected_size=(tw, th) if export_preset != "custom" else None,
         )
         qc["retries_used"] = idx
         qc["encoder_used"] = enc_name
@@ -1545,8 +1672,7 @@ def _render_clip_sync(
         retries_used = idx + 1
 
     if not last_report.get("passed"):
-        if not Path(output_path).exists() or Path(output_path).stat().st_size < 4096:
-            raise RuntimeError(f"FFmpeg clip render failed after {retries_used} retries: {last_err}")
+        raise RuntimeError(f"Clip failed quality validation after {retries_used} attempts: {last_err}")
 
     thumb_ts = min(start_time + min(1.0, duration * 0.25), max(0.0, end_time - 0.1))
     first_kf = keyframes[0] if keyframes else None
@@ -1564,6 +1690,7 @@ def _render_clip_sync(
 
     return {
         "srt_path": srt_path_out,
+        "caption_work_ms": round(caption_work_ms, 1),
         "speaker_x_norm": resolved_x,
         "crop_y_norm": resolved_y,
         "crop_zoom": resolved_zoom,
@@ -1608,55 +1735,89 @@ async def render_single_clip(
     fallback_text: str = "",
     pre_checks: Optional[Dict[str, bool]] = None,
     source_meta: Optional[Dict[str, Any]] = None,
+    export_preset: str = "custom",
+    caption_edits: Optional[Dict[str, str]] = None,
+    background_music: bool = False,
+    keywords: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Render/re-render one clip asynchronously with smart editing and quality verification."""
     output_dir = settings.output_path / project_id
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = str(output_dir / clip_filename)
-    thumbnail_path = str(output_dir / thumb_filename)
-    stem = Path(clip_filename).stem
+    cancel_event = threading.Event()
 
-    info = await asyncio.to_thread(
-        _render_clip_sync,
-        source_path,
-        start_time,
-        end_time,
-        output_path,
-        thumbnail_path,
-        output_dir,
-        stem,
-        preset,
-        aspect_ratio,
-        caption_template,
-        subtitle_font_size,
-        subtitle_font,
-        subtitle_text_color,
-        subtitle_highlight_color,
-        subtitle_bg_color,
-        subtitle_outline,
-        subtitle_position,
-        subtitle_animation,
-        subtitle_word_highlight,
-        add_captions,
-        add_zoom,
-        remove_silence,
-        normalize_audio,
-        max_resolution,
-        watermark,
-        speaker_x_norm,
-        crop_y_norm,
-        crop_zoom,
-        crop_mode,
-        transcript,
-        fallback_text,
-        pre_checks,
-        source_meta,
-    )
+    def render_and_publish():
+        with TemporaryDirectory(dir=output_dir, prefix=".render-") as directory:
+            staging = Path(directory)
+            output_path = str(staging / clip_filename)
+            thumbnail_path = str(staging / thumb_filename)
+            stem = Path(clip_filename).stem
+
+            info = _render_clip_sync(
+                source_path,
+                start_time,
+                end_time,
+                output_path,
+                thumbnail_path,
+                staging,
+                stem,
+                preset,
+                aspect_ratio,
+                caption_template,
+                subtitle_font_size,
+                subtitle_font,
+                subtitle_text_color,
+                subtitle_highlight_color,
+                subtitle_bg_color,
+                subtitle_outline,
+                subtitle_position,
+                subtitle_animation,
+                subtitle_word_highlight,
+                add_captions,
+                add_zoom,
+                remove_silence,
+                normalize_audio,
+                max_resolution,
+                watermark,
+                speaker_x_norm,
+                crop_y_norm,
+                crop_zoom,
+                crop_mode,
+                transcript,
+                fallback_text,
+                pre_checks,
+                source_meta,
+                export_preset,
+                caption_edits,
+                background_music,
+                keywords,
+                cancel_event,
+            )
+            if cancel_event.is_set():
+                raise InterruptedError("Clip render cancelled.")
+
+            # Only publish files from a successful render. A failed edit leaves its prior version intact.
+            for artifact in staging.iterdir():
+                artifact.replace(output_dir / artifact.name)
+            if info.get("srt_path"):
+                info["srt_path"] = str(output_dir / Path(info["srt_path"]).name)
+            else:
+                (output_dir / f"{stem}.srt").unlink(missing_ok=True)
+
+        return info
+
+    worker = asyncio.create_task(asyncio.to_thread(render_and_publish))
+    try:
+        info = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
 
     return {
         "output_path": f"/outputs/{project_id}/{clip_filename}",
         "thumbnail_path": f"/outputs/{project_id}/{thumb_filename}",
         "srt_path": info["srt_path"],
+        "caption_work_ms": info.get("caption_work_ms"),
         "speaker_x_norm": info["speaker_x_norm"],
         "crop_y_norm": info["crop_y_norm"],
         "crop_zoom": info["crop_zoom"],
@@ -1695,6 +1856,9 @@ async def generate_clip_files(
     on_clip_ready: Optional[Callable[[Dict[str, Any]], Any]] = None,
     max_workers: Optional[int] = None,
     start_index: int = 0,
+    export_preset: str = "custom",
+    background_music: bool = False,
+    filename_prefix: str = "clip",
 ) -> List[Dict]:
     """
     Generate, quality-verify, and store rendered clip files using a bounded parallel
@@ -1723,8 +1887,9 @@ async def generate_clip_files(
 
     async def _render_one(idx: int, candidate: Dict) -> Tuple[int, Optional[Dict]]:
         clip_num = start_index + idx + 1
-        clip_filename = f"clip_{clip_num}.mp4"
-        thumb_filename = f"thumb_{clip_num}.jpg"
+        clip_filename = f"{filename_prefix}_{clip_num}.mp4"
+        thumb_prefix = "thumb" if filename_prefix == "clip" else filename_prefix + "_thumb"
+        thumb_filename = f"{thumb_prefix}_{clip_num}.jpg"
         async with sem:
             rendered = await render_single_clip(
                 source_path=source_path,
@@ -1755,6 +1920,9 @@ async def generate_clip_files(
                 fallback_text=candidate.get("transcript_excerpt", ""),
                 pre_checks=candidate.get("pre_quality_checks"),
                 source_meta=source_meta,
+                export_preset=export_preset,
+                background_music=background_music,
+                keywords=(candidate.get("editorial") or {}).get("keywords"),
             )
             return idx, {**candidate, **rendered}
 
@@ -1763,12 +1931,12 @@ async def generate_clip_files(
         try:
             idx, item = await fut
             if item is not None:
-                results_by_idx[idx] = item
-                completed_cnt += 1
                 if on_clip_ready is not None:
                     cb_res = on_clip_ready(item)
                     if inspect.isawaitable(cb_res):
                         await cb_res
+                results_by_idx[idx] = item
+                completed_cnt += 1
                 if progress_callback:
                     enc = item.get("encoder_used", "hw")
                     progress_callback(
@@ -1785,6 +1953,6 @@ async def generate_clip_files(
             )
         except Exception as e:
             completed_cnt += 1
-            print(f"Error generating clip: {e}")
+            logger.warning("Clip candidate failed render or delivery: %s", e)
 
     return [results_by_idx[i] for i in sorted(results_by_idx.keys())]

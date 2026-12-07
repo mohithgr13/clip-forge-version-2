@@ -1,6 +1,7 @@
 """ClipForge AI - Video Upload & Ingestion API Routes"""
 import re
 import uuid
+import time
 import subprocess
 import json
 from datetime import datetime
@@ -154,6 +155,7 @@ async def ingest_youtube(
     user: dict = Depends(get_current_user),
 ):
     """Download and ingest a YouTube VOD or live stream URL for AI processing."""
+    submitted_at = time.time()
     limits = _enforce_upload_quota(user)
 
     from app.services.youtube.live_stream import is_live_url_candidate
@@ -190,10 +192,22 @@ async def ingest_youtube(
             )
 
     plan_max_min = int(limits.get("max_duration_minutes", 300))
-    req_max_min = getattr(data, "max_duration_minutes", plan_max_min) or plan_max_min
-    effective_max_min = min(plan_max_min, max(1, min(300, req_max_min)))
+    if is_live:
+        effective_max_min = min(plan_max_min, data.max_duration_minutes or plan_max_min)
+    else:
+        ceilings = [value for value in (settings.YOUTUBE_VOD_MAX_MINUTES, data.max_duration_minutes) if value and value > 0]
+        effective_max_min = min(ceilings) if ceilings else 0
 
     project_id = str(uuid.uuid4())
+    generation = None
+    if data.generation is not None and not is_live:
+        from pydantic import ValidationError
+        from app.schemas.schemas import ClipGenerateRequest
+
+        try:
+            generation = ClipGenerateRequest.model_validate({**data.generation, "project_id": project_id})
+        except ValidationError as error:
+            raise HTTPException(status_code=422, detail="Invalid clip generation settings.") from error
 
     if is_live:
         video_data = {
@@ -236,7 +250,9 @@ async def ingest_youtube(
         "youtube_url": raw_url,
         "youtube_id": video_id,
         "is_live": False,
-        "status": ProcessingStatus.DOWNLOADING,
+        "submitted_at": submitted_at,
+        "max_duration_minutes": effective_max_min,
+        "status": ProcessingStatus.PENDING if generation else ProcessingStatus.DOWNLOADING,
         "progress": 5,
         "current_step": "Downloading YouTube video...",
         "message": "",
@@ -249,6 +265,20 @@ async def ingest_youtube(
     }
     _videos_db[project_id] = video_data
     upsert_video(video_data)
+
+    if generation:
+        from app.api.clips import queue_clip_generation
+
+        try:
+            queued = await queue_clip_generation(project_id, generation, background_tasks, False, user)
+        except HTTPException as error:
+            video_data.update(status=ProcessingStatus.FAILED, current_step="Submission rejected", message=str(error.detail))
+            upsert_video(video_data)
+            raise
+        return {
+            "id": project_id, "project_id": project_id, "video_id": video_id,
+            "url": raw_url, "is_live": False, **queued,
+        }
 
     background_tasks.add_task(
         _download_youtube_background,
